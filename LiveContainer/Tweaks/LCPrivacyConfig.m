@@ -6,8 +6,8 @@
 //
 
 @import Foundation;
-#import "Tweaks.h"
 #import "../utils.h"
+#import "Tweaks.h"
 #include <mach-o/dyld.h>
 #include <os/lock.h>
 
@@ -236,13 +236,18 @@ void LCPrivacyApplyAllLateClassHooks(void) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (!cfg.enabled) return;
 
+    BOOL shouldRegisterDyldCb = NO;
     os_unfair_lock_lock(&gLateHooksLock);
     LCDeviceSpoofApplyLateClassHooks();
     LCPrivacyFirewallApplyLateClassHooks();
     LCWebViewPrivacyApplyLateClassHooks();
     if (!gDyldLateCallbackRegistered) {
         gDyldLateCallbackRegistered = YES;
-        _dyld_register_func_for_add_image(lc_privacy_dyld_add_image_cb);
+        shouldRegisterDyldCb = YES;
     }
     os_unfair_lock_unlock(&gLateHooksLock);
+
+    if (shouldRegisterDyldCb) {
+        _dyld_register_func_for_add_image(lc_privacy_dyld_add_image_cb);
+    }
 }
