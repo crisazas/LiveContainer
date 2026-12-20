@@ -15,13 +15,14 @@
 
 static BOOL gWebKitHooked = NO;
 static const void *kLCScriptInjectedKey = &kLCScriptInjectedKey;
+static const void *kLCProxyAppliedKey = &kLCProxyAppliedKey;
 
 static id (*orig_WKWebsiteDataStore_defaultDataStore)(id, SEL) = NULL;
 static id (*orig_WKWebsiteDataStore_nonPersistentDataStore)(id, SEL) = NULL;
 static id (*orig_WKWebsiteDataStore_dataStoreForIdentifier)(id, SEL, id) = NULL;
-static id (*orig_WKWebViewConfig_init)(id, SEL) = NULL;
+static void *(*orig_WKWebViewConfig_init)(void *, SEL) = NULL;
 static void (*orig_WKWebViewConfig_setWebsiteDataStore)(id, SEL, id) = NULL;
-static id (*orig_WKWebView_initWithFrameConfig)(id, SEL, CGRect, id) = NULL;
+static void *(*orig_WKWebView_initWithFrameConfig)(void *, SEL, CGRect, id) = NULL;
 static void (*orig_WKWebView_setCustomUserAgent)(id, SEL, id) = NULL;
 static __thread BOOL gInDataStoreForIdHook = NO;
 
@@ -374,12 +375,13 @@ static NSString *lc_build_antifingerprint_js(void) {
 "      },'get offsetWidth'),configurable:true});"
 "    }"
 "  }"
-"  // ClientRects deterministic subpixel variance"
+"  // ClientRects deterministic subpixel variance (preserves 0x0 hidden rects and DOMRect prototype)"
 "  var rectJitter=((mulberry32(SEED^0xC11E47)() - 0.5) * 0.0004);"
 "  var jitterRect=function(r){"
-"    if(!r||typeof r.width!=='number')return r;"
+"    if(!r||typeof r.width!=='number'||(r.width===0&&r.height===0))return r;"
 "    try{"
 "      var x=r.x+rectJitter,y=r.y+rectJitter,w=r.width+rectJitter,h=r.height+rectJitter;"
+"      if(typeof DOMRect==='function')return new DOMRect(x,y,w,h);"
 "      return {x:x,y:y,width:w,height:h,top:y,left:x,right:x+w,bottom:y+h,toJSON:function(){return {x:x,y:y,width:w,height:h,top:y,left:x,right:x+w,bottom:y+h};}};"
 "    }catch(e){return r;}"
 "  };"
@@ -486,6 +488,7 @@ static NSUUID *lc_derive_scoped_uuid(NSUUID *requestedUUID, NSString *containerU
 
 static void lc_apply_proxy_to_datastore(id dataStore) {
     if (!dataStore) return;
+    if ([objc_getAssociatedObject(dataStore, kLCProxyAppliedKey) boolValue]) return;
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (!cfg.enabled || !cfg.proxyEnabled) return;
     if (!cfg.hasActiveProxyEndpoint && !cfg.blockWithoutProxy) return;
@@ -496,6 +499,7 @@ static void lc_apply_proxy_to_datastore(id dataStore) {
             id nwProxy = LCCreateNWProxyConfigIfAvailable();
             if (nwProxy) {
                 ((void (*)(id, SEL, id))objc_msgSend)(dataStore, setProxySel, @[nwProxy]);
+                objc_setAssociatedObject(dataStore, kLCProxyAppliedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
     }
@@ -552,9 +556,10 @@ static void lc_inject_user_script_into_config(id config) {
 
     NSString *js = lc_build_antifingerprint_js();
     // WKUserScriptInjectionTimeAtDocumentStart = 0, forMainFrameOnly = NO
-    id allocScript = ((id (*)(id, SEL))objc_msgSend)(scriptClass, @selector(alloc));
+    void *rawAlloc = ((void *(*)(id, SEL))objc_msgSend)(scriptClass, @selector(alloc));
     SEL initSel = NSSelectorFromString(@"initWithSource:injectionTime:forMainFrameOnly:");
-    id userScript = ((id (*)(id, SEL, id, NSInteger, BOOL))objc_msgSend)(allocScript, initSel, js, 0, NO);
+    void *rawScript = ((void *(*)(void *, SEL, id, NSInteger, BOOL))objc_msgSend)(rawAlloc, initSel, js, 0, NO);
+    id userScript = CFBridgingRelease(rawScript);
     if (userScript) {
         SEL addSel = NSSelectorFromString(@"addUserScript:");
         if ([ucc respondsToSelector:addSel]) {
@@ -627,13 +632,14 @@ static void hook_WKWebView_setCustomUserAgent(id self, SEL _cmd, id ua) {
     }
 }
 
-static id hook_WKWebViewConfig_init(id self, SEL _cmd) {
-    id cfgObj = orig_WKWebViewConfig_init ? orig_WKWebViewConfig_init(self, _cmd) : nil;
-    if (cfgObj) {
+static void *hook_WKWebViewConfig_init(void *selfPtr, SEL _cmd) {
+    void *rawCfg = orig_WKWebViewConfig_init ? orig_WKWebViewConfig_init(selfPtr, _cmd) : NULL;
+    if (rawCfg) {
+        id cfgObj = (__bridge id)rawCfg;
         LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
         if (cfg.enabled) {
             Class dsClass = objc_getClass("WKWebsiteDataStore");
-            if (dsClass && (cfg.isolateWebDataStore || cfg.hasActiveProxyEndpoint)) {
+            if (dsClass && (cfg.isolateWebDataStore || cfg.hasActiveProxyEndpoint || cfg.blockWithoutProxy)) {
                 id ds = lc_get_container_datastore(dsClass);
                 if (ds && orig_WKWebViewConfig_setWebsiteDataStore) {
                     orig_WKWebViewConfig_setWebsiteDataStore(cfgObj, NSSelectorFromString(@"setWebsiteDataStore:"), ds);
@@ -644,7 +650,7 @@ static id hook_WKWebViewConfig_init(id self, SEL _cmd) {
             }
         }
     }
-    return cfgObj;
+    return rawCfg;
 }
 
 static void hook_WKWebViewConfig_setWebsiteDataStore(id self, SEL _cmd, id dataStore) {
@@ -658,7 +664,7 @@ static void hook_WKWebViewConfig_setWebsiteDataStore(id self, SEL _cmd, id dataS
     }
 }
 
-static id hook_WKWebView_initWithFrameConfig(id self, SEL _cmd, CGRect frame, id configuration) {
+static void *hook_WKWebView_initWithFrameConfig(void *selfPtr, SEL _cmd, CGRect frame, id configuration) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (cfg.enabled && configuration) {
         if (cfg.antiFingerprintWebView) {
@@ -670,9 +676,10 @@ static id hook_WKWebView_initWithFrameConfig(id self, SEL _cmd, CGRect frame, id
             lc_apply_proxy_to_datastore(ds);
         }
     }
-    id webView = orig_WKWebView_initWithFrameConfig ? orig_WKWebView_initWithFrameConfig(self, _cmd, frame, configuration) : nil;
-    if (webView && cfg.enabled && cfg.spoofDeviceProfile &&
+    void *rawWebView = orig_WKWebView_initWithFrameConfig ? orig_WKWebView_initWithFrameConfig(selfPtr, _cmd, frame, configuration) : NULL;
+    if (rawWebView && cfg.enabled && cfg.spoofDeviceProfile &&
         cfg.systemVersion.length > 0 && ![cfg.systemVersion isEqualToString:@"auto"]) {
+        id webView = (__bridge id)rawWebView;
         SEL getUASel = NSSelectorFromString(@"customUserAgent");
         SEL setUASel = NSSelectorFromString(@"setCustomUserAgent:");
         if ([webView respondsToSelector:getUASel] && [webView respondsToSelector:setUASel]) {
@@ -682,7 +689,7 @@ static id hook_WKWebView_initWithFrameConfig(id self, SEL _cmd, CGRect frame, id
             }
         }
     }
-    return webView;
+    return rawWebView;
 }
 
 #pragma mark - Initialization
@@ -719,7 +726,7 @@ void LCWebViewPrivacyApplyLateClassHooks(void) {
 
     Method mCfgInit = class_getInstanceMethod(cfgClass, @selector(init));
     if (mCfgInit) {
-        orig_WKWebViewConfig_init = (id (*)(id, SEL))method_getImplementation(mCfgInit);
+        orig_WKWebViewConfig_init = (void *(*)(void *, SEL))method_getImplementation(mCfgInit);
         method_setImplementation(mCfgInit, (IMP)hook_WKWebViewConfig_init);
     }
 
@@ -731,7 +738,7 @@ void LCWebViewPrivacyApplyLateClassHooks(void) {
 
     Method mWVInit = class_getInstanceMethod(wvClass, NSSelectorFromString(@"initWithFrame:configuration:"));
     if (mWVInit) {
-        orig_WKWebView_initWithFrameConfig = (id (*)(id, SEL, CGRect, id))method_getImplementation(mWVInit);
+        orig_WKWebView_initWithFrameConfig = (void *(*)(void *, SEL, CGRect, id))method_getImplementation(mWVInit);
         method_setImplementation(mWVInit, (IMP)hook_WKWebView_initWithFrameConfig);
     }
 

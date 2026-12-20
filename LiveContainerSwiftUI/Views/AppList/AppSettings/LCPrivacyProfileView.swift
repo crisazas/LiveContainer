@@ -17,6 +17,7 @@ struct LCPrivacyProfileView: View {
     @State private var idfvText: String = ""
     @State private var idfaText: String = ""
     @State private var isBatchUpdating: Bool = false
+    @State private var initialProfileSnapshot: LCPrivacyProfile? = nil
 
     var body: some View {
         Form {
@@ -389,11 +390,14 @@ struct LCPrivacyProfileView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             syncTextFields()
+            initialProfileSnapshot = container.privacyProfile
         }
         .onDisappear {
             commitPort()
             commitCoordinates()
-            onSave()
+            if initialProfileSnapshot != container.privacyProfile {
+                onSave()
+            }
         }
     }
 

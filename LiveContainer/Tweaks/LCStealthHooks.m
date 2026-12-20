@@ -13,6 +13,7 @@
 @import ObjectiveC;
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -53,12 +54,14 @@
 #endif
 
 static NSString *gGuestExecPath = nil;
+static NSString *gGuestBundlePath = nil;
 static NSString *gGuestProcessName = nil;
 static NSString *gGuestBundleId = nil;
 static NSString *gGuestTeamId = nil;
 static NSString *gGuestEntitlementsXML = nil;
 static NSDictionary *gGuestEntitlements = nil;
 static char gGuestPrognameBuf[256] = {0};
+static char gGuestBundlePathBuf[PATH_MAX] = {0};
 
 #pragma mark - Process & Path Hooks
 
@@ -79,19 +82,16 @@ static bool lc_is_hidden_env_key(const char *name) {
 
 static char *hook_getenv(const char *name) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.stealthProcessAndPaths && lc_is_hidden_env_key(name)) {
-        // Allow LiveContainer's own helper dylibs (TweakLoader, SideStoreSupport) to read LC_* vars
+    if (cfg.enabled && cfg.stealthProcessAndPaths && gGuestBundlePathBuf[0] != '\0' && lc_is_hidden_env_key(name)) {
+        // Positive check: ONLY hide LC_*/LP_*/DYLD_* from callers inside the guest app bundle.
+        // Never interfere with TweakLoader, SideStoreSupport, LiveContainerShared (even if renamed by dyld hiding), or Apple frameworks.
         void *caller = __builtin_return_address(0);
         Dl_info ci;
         if (orig_dladdr && orig_dladdr(caller, &ci) != 0 && ci.dli_fname) {
-            if (strstr(ci.dli_fname, "TweakLoader") != NULL ||
-                strstr(ci.dli_fname, "SideStoreSupport") != NULL ||
-                strstr(ci.dli_fname, "LiveContainer") != NULL ||
-                strstr(ci.dli_fname, "LiveProcess") != NULL) {
-                return orig_getenv ? orig_getenv(name) : NULL;
+            if (strstr(ci.dli_fname, gGuestBundlePathBuf) != NULL) {
+                return NULL;
             }
         }
-        return NULL;
     }
     return orig_getenv ? orig_getenv(name) : NULL;
 }
@@ -367,10 +367,14 @@ void LCStealthHooksInit(NSString *guestBundlePath, NSString *guestHomePath) {
     if (!cfg.enabled) return;
 
     NSBundle *mainBundle = NSBundle.mainBundle;
+    gGuestBundlePath = guestBundlePath ?: mainBundle.bundlePath ?: @"";
     gGuestExecPath = mainBundle.executablePath ?: @"";
     gGuestBundleId = NSUserDefaults.lcGuestAppId ?: mainBundle.bundleIdentifier ?: @"";
     gGuestProcessName = mainBundle.infoDictionary[@"CFBundleExecutable"] ?: gGuestExecPath.lastPathComponent ?: @"App";
     strlcpy(gGuestPrognameBuf, gGuestProcessName.UTF8String, sizeof(gGuestPrognameBuf));
+    if (gGuestBundlePath.length > 0) {
+        strlcpy(gGuestBundlePathBuf, gGuestBundlePath.fileSystemRepresentation, sizeof(gGuestBundlePathBuf));
+    }
 
     if (cfg.stealthProcessAndPaths) {
         orig_proc_pidpath = dlsym(RTLD_DEFAULT, "proc_pidpath");

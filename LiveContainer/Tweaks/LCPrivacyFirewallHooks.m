@@ -51,8 +51,9 @@ static id lc_build_synthetic_location(void) {
     double jLon = ((double)(arc4random_uniform(1000)) - 500.0) * 0.0000001;
     double lat = cfg.fakeLatitude + jLat;
     double lon = cfg.fakeLongitude + jLon;
-    id allocObj = ((id (*)(id, SEL))objc_msgSend)(clLocClass, @selector(alloc));
-    return ((id (*)(id, SEL, double, double))objc_msgSend)(allocObj, NSSelectorFromString(@"initWithLatitude:longitude:"), lat, lon);
+    void *rawAlloc = ((void *(*)(id, SEL))objc_msgSend)(clLocClass, @selector(alloc));
+    void *rawLoc = ((void *(*)(void *, SEL, double, double))objc_msgSend)(rawAlloc, NSSelectorFromString(@"initWithLatitude:longitude:"), lat, lon);
+    return CFBridgingRelease(rawLoc);
 }
 
 static void lc_deliver_synthetic_location(id manager) {

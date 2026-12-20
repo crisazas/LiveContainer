@@ -285,7 +285,7 @@ static CFStringRef hook_MGGetStringAnswer(CFStringRef property) {
 
 #pragma mark - Metal GPU hook
 
-static id (*orig_MTLCreateSystemDefaultDevice)(void) = NULL;
+static void *(*orig_MTLCreateSystemDefaultDevice)(void) = NULL;
 static NSString *(*orig_MTLDevice_name)(id, SEL) = NULL;
 
 static NSString *hook_MTLDevice_name(id self, SEL _cmd) {
@@ -296,9 +296,10 @@ static NSString *hook_MTLDevice_name(id self, SEL _cmd) {
     return orig_MTLDevice_name ? orig_MTLDevice_name(self, _cmd) : @"Apple GPU";
 }
 
-static id hook_MTLCreateSystemDefaultDevice(void) {
-    id dev = orig_MTLCreateSystemDefaultDevice ? orig_MTLCreateSystemDefaultDevice() : nil;
-    if (dev) {
+static void *hook_MTLCreateSystemDefaultDevice(void) {
+    void *rawDev = orig_MTLCreateSystemDefaultDevice ? orig_MTLCreateSystemDefaultDevice() : NULL;
+    if (rawDev) {
+        id dev = (__bridge id)rawDev;
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             Class cls = [dev class];
@@ -309,7 +310,7 @@ static id hook_MTLCreateSystemDefaultDevice(void) {
             }
         });
     }
-    return dev;
+    return rawDev;
 }
 
 #pragma mark - UIDevice & NSProcessInfo hooks
