@@ -6,6 +6,7 @@
 //
 
 @import Foundation;
+@import UIKit;
 #import "../utils.h"
 #import "Tweaks.h"
 #include <mach-o/dyld.h>
@@ -110,13 +111,21 @@ static LCPrivacyRuntimeConfig *gPrivacyConfig = nil;
 }
 
 - (NSString *)effectiveUserAgent {
-    NSString *osUnderscore = [self.systemVersion stringByReplacingOccurrencesOfString:@"." withString:@"_"];
-    NSString *safariVer = self.systemVersion;
+    NSString *ver = self.systemVersion;
+    if (ver.length == 0 || [ver isEqualToString:@"auto"]) {
+        NSOperatingSystemVersion osVer = NSProcessInfo.processInfo.operatingSystemVersion;
+        if (osVer.patchVersion > 0) {
+            ver = [NSString stringWithFormat:@"%ld.%ld.%ld", (long)osVer.majorVersion, (long)osVer.minorVersion, (long)osVer.patchVersion];
+        } else {
+            ver = [NSString stringWithFormat:@"%ld.%ld", (long)osVer.majorVersion, (long)osVer.minorVersion];
+        }
+    }
+    NSString *osUnderscore = [ver stringByReplacingOccurrencesOfString:@"." withString:@"_"];
     // Standard iOS Mobile Safari / WKWebView User-Agent format
     return [NSString stringWithFormat:
             @"Mozilla/5.0 (iPhone; CPU iPhone OS %@ like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/%@ Mobile/15E148 Safari/604.1",
             osUnderscore ?: @"18_3_1",
-            safariVer ?: @"18.3.1"];
+            ver ?: @"18.3.1"];
 }
 
 @end
@@ -165,9 +174,14 @@ void LCPrivacyConfigInit(NSString *containerFolderName, NSDictionary *containerI
     cfg.screenHeight = [pdict[@"screenHeight"] isKindOfClass:NSNumber.class] ? [pdict[@"screenHeight"] integerValue] : preset->screenHeight;
     cfg.screenScale = [pdict[@"screenScale"] isKindOfClass:NSNumber.class] ? [pdict[@"screenScale"] integerValue] : preset->screenScale;
     cfg.deviceName = lc_str_default(pdict, @"deviceName", @"iPhone");
-    cfg.systemVersion = lc_str_default(pdict, @"systemVersion", @(iosPreset->version));
-    cfg.buildVersion = lc_str_default(pdict, @"buildVersion", @(iosPreset->build));
-    cfg.darwinRelease = lc_str_default(pdict, @"darwinRelease", @(iosPreset->darwin));
+    cfg.systemVersion = lc_str_default(pdict, @"systemVersion", @"auto");
+    if ([cfg.systemVersion isEqualToString:@"auto"]) {
+        cfg.buildVersion = @"";
+        cfg.darwinRelease = @"";
+    } else {
+        cfg.buildVersion = lc_str_default(pdict, @"buildVersion", @(iosPreset->build));
+        cfg.darwinRelease = lc_str_default(pdict, @"darwinRelease", @(iosPreset->darwin));
+    }
     cfg.spoofMetalGPU = lc_bool_default(pdict, @"spoofMetalGPU", YES);
     cfg.spoofMobileGestalt = lc_bool_default(pdict, @"spoofMobileGestalt", YES);
     cfg.spoofSysctlAndUname = lc_bool_default(pdict, @"spoofSysctlAndUname", YES);

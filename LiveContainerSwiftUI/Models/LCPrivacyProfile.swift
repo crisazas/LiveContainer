@@ -45,11 +45,11 @@ struct LCIOSVersionPreset: Identifiable, Hashable {
     let darwinRelease: String
 
     static let catalog: [LCIOSVersionPreset] = [
-        LCIOSVersionPreset(id: "18.3.1", buildVersion: "22D72", darwinRelease: "24.3.0"),
-        LCIOSVersionPreset(id: "18.3",   buildVersion: "22D63", darwinRelease: "24.3.0"),
+        LCIOSVersionPreset(id: "auto",   buildVersion: "",       darwinRelease: ""),
+        LCIOSVersionPreset(id: "27.0.1", buildVersion: "24A446", darwinRelease: "26.0.0"),
+        LCIOSVersionPreset(id: "26.3",   buildVersion: "23D50",  darwinRelease: "25.3.0"),
+        LCIOSVersionPreset(id: "18.3.1", buildVersion: "22D72",  darwinRelease: "24.3.0"),
         LCIOSVersionPreset(id: "18.2.1", buildVersion: "22C161", darwinRelease: "24.2.0"),
-        LCIOSVersionPreset(id: "18.1.1", buildVersion: "22B91", darwinRelease: "24.1.0"),
-        LCIOSVersionPreset(id: "18.0.1", buildVersion: "22A3370", darwinRelease: "24.0.0"),
     ]
 
     static func find(_ version: String) -> LCIOSVersionPreset {
@@ -112,13 +112,13 @@ struct LCPrivacyProfile: Equatable {
     // Master toggle (default ON)
     var enabled: Bool = true
 
-    // Coherent device profile (default ON)
+    // Coherent device profile (default ON; systemVersion "auto" matches host iOS to avoid UIKit/SDK crashes)
     var spoofDeviceProfile: Bool = true
     var devicePresetId: String = "iPhone16,1"
     var deviceName: String = "iPhone"
-    var systemVersion: String = "18.3.1"
-    var buildVersion: String = "22D72"
-    var darwinRelease: String = "24.3.0"
+    var systemVersion: String = "auto"
+    var buildVersion: String = ""
+    var darwinRelease: String = ""
     var spoofMetalGPU: Bool = true
     var spoofMobileGestalt: Bool = true
     var spoofSysctlAndUname: Bool = true
@@ -206,17 +206,31 @@ struct LCPrivacyProfile: Equatable {
     static func defaultProfile(forFolderName folderName: String) -> LCPrivacyProfile {
         let seed = deterministicHash(folderName.isEmpty ? UUID().uuidString : folderName)
         let device = LCDevicePreset.catalog[Int(seed % UInt64(LCDevicePreset.catalog.count))]
-        let ios = LCIOSVersionPreset.catalog[Int((seed >> 8) % UInt64(LCIOSVersionPreset.catalog.count))]
 
         var profile = LCPrivacyProfile()
         profile.devicePresetId = device.id
-        profile.systemVersion = ios.id
-        profile.buildVersion = ios.buildVersion
-        profile.darwinRelease = ios.darwinRelease
+        profile.systemVersion = "auto"
+        profile.buildVersion = ""
+        profile.darwinRelease = ""
         profile.spoofedIDFA = deterministicUUID(seed: seed, salt: 0x1DFA)
         profile.webDataStoreUUID = deterministicUUID(seed: seed, salt: 0x57EB)
         profile.fingerprintSeed = seed
         return profile
+    }
+
+    static func cleanupWebDataStoreFolder(uuidString: String) {
+        guard !uuidString.isEmpty, UUID(uuidString: uuidString) != nil else { return }
+        let fm = FileManager.default
+        if let libDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first {
+            let storeDir = libDir
+                .appendingPathComponent("WebKit", isDirectory: true)
+                .appendingPathComponent("WebsiteData", isDirectory: true)
+                .appendingPathComponent("Store", isDirectory: true)
+                .appendingPathComponent(uuidString, isDirectory: true)
+            if fm.fileExists(atPath: storeDir.path) {
+                try? fm.removeItem(at: storeDir)
+            }
+        }
     }
 
     init() {}
@@ -294,9 +308,7 @@ struct LCPrivacyProfile: Equatable {
     mutating func randomizeIdentity() {
         let otherDevices = LCDevicePreset.catalog.filter { $0.id != devicePresetId }
         let device = otherDevices.randomElement() ?? LCDevicePreset.catalog[0]
-        let ios = LCIOSVersionPreset.catalog.randomElement() ?? LCIOSVersionPreset.catalog[0]
         applyDevicePreset(device)
-        applyIOSVersionPreset(ios)
         spoofedIDFA = UUID().uuidString
         webDataStoreUUID = UUID().uuidString
         var newSeed = UInt64.random(in: 1...UInt64.max)

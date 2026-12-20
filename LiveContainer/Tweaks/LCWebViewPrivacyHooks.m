@@ -381,6 +381,9 @@ static NSString *lc_rewrite_user_agent(NSString *ua) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (!cfg.enabled || !cfg.spoofDeviceProfile) return ua;
     if (ua.length == 0) return cfg.effectiveUserAgent;
+    if (cfg.systemVersion.length == 0 || [cfg.systemVersion isEqualToString:@"auto"]) {
+        return ua;
+    }
     NSString *osUnderscore = [cfg.systemVersion stringByReplacingOccurrencesOfString:@"." withString:@"_"];
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"CPU iPhone OS [0-9_]+" options:0 error:nil];
     if (re) {

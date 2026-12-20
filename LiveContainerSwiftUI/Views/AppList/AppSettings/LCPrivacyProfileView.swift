@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import WebKit
 
 struct LCPrivacyProfileView: View {
     @ObservedObject var container: LCContainer
@@ -54,7 +53,11 @@ struct LCPrivacyProfileView: View {
 
                         Picker("Versión de iOS", selection: $container.privacyProfile.systemVersion) {
                             ForEach(LCIOSVersionPreset.catalog) { ver in
-                                Text("iOS \(ver.id) (\(ver.buildVersion))").tag(ver.id)
+                                if ver.id == "auto" {
+                                    Text("Versión real del iPhone (Recomendado)").tag(ver.id)
+                                } else {
+                                    Text("iOS \(ver.id) (\(ver.buildVersion))").tag(ver.id)
+                                }
                             }
                         }
                         .onChange(of: container.privacyProfile.systemVersion) { newVer in
@@ -420,11 +423,7 @@ struct LCPrivacyProfileView: View {
     }
 
     private func removeWebDataStoreSafely(_ uuidString: String) {
-        if #available(iOS 17.0, *), let oldUUID = UUID(uuidString: uuidString) {
-            DispatchQueue.main.async {
-                WKWebsiteDataStore.remove(forIdentifier: oldUUID) { _ in }
-            }
-        }
+        LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: uuidString)
     }
 
     private func randomizeAll() {

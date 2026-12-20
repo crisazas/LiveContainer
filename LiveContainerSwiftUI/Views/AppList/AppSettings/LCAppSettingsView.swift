@@ -110,11 +110,11 @@ struct LCAppSettingsView: View {
             
             Section {
                 List{
-                    ForEach(model.uiContainers.indices, id:\.self) { i in
+                    ForEach(model.uiContainers, id:\.folderName) { container in
                         NavigationLink {
-                            LCContainerView(container: model.uiContainers[i], uiDefaultDataFolder: $model.uiDefaultDataFolder, delegate: self)
+                            LCContainerView(container: container, uiDefaultDataFolder: $model.uiDefaultDataFolder, delegate: self)
                         } label: {
-                            Text(model.uiContainers[i].name)
+                            Text(container.name)
                         }
                     }
                 }

@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import WebKit
 
 protocol LCContainerViewDelegate {
     func unbindContainer(container: LCContainer)
@@ -305,11 +304,7 @@ struct LCContainerView : View {
         do {
             let fm = FileManager.default
             try fm.removeItem(at: container.containerURL)
-            if #available(iOS 17.0, *), let webUUID = UUID(uuidString: container.privacyProfile.webDataStoreUUID) {
-                await MainActor.run {
-                    WKWebsiteDataStore.remove(forIdentifier: webUUID) { _ in }
-                }
-            }
+            LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: container.privacyProfile.webDataStoreUUID)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
@@ -361,11 +356,7 @@ struct LCContainerView : View {
                 }
                 try fm.removeItem(at: file)
             }
-            if #available(iOS 17.0, *), let webUUID = UUID(uuidString: container.privacyProfile.webDataStoreUUID) {
-                await MainActor.run {
-                    WKWebsiteDataStore.remove(forIdentifier: webUUID) { _ in }
-                }
-            }
+            LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: container.privacyProfile.webDataStoreUUID)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true

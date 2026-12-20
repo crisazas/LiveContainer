@@ -22,6 +22,11 @@
 
 #pragma mark - Helpers
 
+static BOOL lc_should_spoof_os_version(LCPrivacyRuntimeConfig *cfg) {
+    return cfg.enabled && cfg.spoofDeviceProfile &&
+           cfg.systemVersion.length > 0 && ![cfg.systemVersion isEqualToString:@"auto"];
+}
+
 static NSOperatingSystemVersion lc_parse_os_version(NSString *verStr) {
     NSOperatingSystemVersion ver = {18, 3, 1};
     NSArray<NSString *> *parts = [verStr componentsSeparatedByString:@"."];
@@ -103,7 +108,7 @@ static int hook_uname(struct utsname *buf) {
         if (cfg.deviceName.length > 0) {
             strlcpy(buf->nodename, cfg.deviceName.UTF8String, sizeof(buf->nodename));
         }
-        if (cfg.darwinRelease.length > 0) {
+        if (lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
             strlcpy(buf->release, cfg.darwinRelease.UTF8String, sizeof(buf->release));
             NSString *verStr = [NSString stringWithFormat:@"Darwin Kernel Version %@: root:xnu-11215.81.4~3/RELEASE_ARM64_T8130", cfg.darwinRelease];
             strlcpy(buf->version, verStr.UTF8String, sizeof(buf->version));
@@ -122,15 +127,15 @@ static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void
             return lc_write_cstr_sysctl(cfg.devicePresetId.UTF8String, oldp, oldlenp);
         } else if (strcmp(name, "hw.model") == 0) {
             return lc_write_cstr_sysctl(cfg.hwModel.UTF8String, oldp, oldlenp);
-        } else if (strcmp(name, "kern.osversion") == 0) {
+        } else if (strcmp(name, "kern.osversion") == 0 && lc_should_spoof_os_version(cfg) && cfg.buildVersion.length > 0) {
             return lc_write_cstr_sysctl(cfg.buildVersion.UTF8String, oldp, oldlenp);
-        } else if (strcmp(name, "kern.osproductversion") == 0) {
+        } else if (strcmp(name, "kern.osproductversion") == 0 && lc_should_spoof_os_version(cfg)) {
             return lc_write_cstr_sysctl(cfg.systemVersion.UTF8String, oldp, oldlenp);
-        } else if (strcmp(name, "kern.osrelease") == 0) {
+        } else if (strcmp(name, "kern.osrelease") == 0 && lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
             return lc_write_cstr_sysctl(cfg.darwinRelease.UTF8String, oldp, oldlenp);
         } else if (strcmp(name, "kern.hostname") == 0) {
             return lc_write_cstr_sysctl(cfg.deviceName.UTF8String, oldp, oldlenp);
-        } else if (strcmp(name, "kern.version") == 0) {
+        } else if (strcmp(name, "kern.version") == 0 && lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
             NSString *verStr = [NSString stringWithFormat:@"Darwin Kernel Version %@: root:xnu-11215.81.4~3/RELEASE_ARM64_T8130", cfg.darwinRelease];
             return lc_write_cstr_sysctl(verStr.UTF8String, oldp, oldlenp);
         } else if (strcmp(name, "hw.ncpu") == 0 ||
@@ -169,15 +174,23 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
             } else if (name[0] == CTL_KERN) {
                 switch (name[1]) {
                     case KERN_OSVERSION:
-                        return lc_write_cstr_sysctl(cfg.buildVersion.UTF8String, oldp, oldlenp);
+                        if (lc_should_spoof_os_version(cfg) && cfg.buildVersion.length > 0) {
+                            return lc_write_cstr_sysctl(cfg.buildVersion.UTF8String, oldp, oldlenp);
+                        }
+                        break;
                     case KERN_OSRELEASE:
-                        return lc_write_cstr_sysctl(cfg.darwinRelease.UTF8String, oldp, oldlenp);
+                        if (lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
+                            return lc_write_cstr_sysctl(cfg.darwinRelease.UTF8String, oldp, oldlenp);
+                        }
+                        break;
                     case KERN_HOSTNAME:
                         return lc_write_cstr_sysctl(cfg.deviceName.UTF8String, oldp, oldlenp);
-                    case KERN_VERSION: {
-                        NSString *verStr = [NSString stringWithFormat:@"Darwin Kernel Version %@: root:xnu-11215.81.4~3/RELEASE_ARM64_T8130", cfg.darwinRelease];
-                        return lc_write_cstr_sysctl(verStr.UTF8String, oldp, oldlenp);
-                    }
+                    case KERN_VERSION:
+                        if (lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
+                            NSString *verStr = [NSString stringWithFormat:@"Darwin Kernel Version %@: root:xnu-11215.81.4~3/RELEASE_ARM64_T8130", cfg.darwinRelease];
+                            return lc_write_cstr_sysctl(verStr.UTF8String, oldp, oldlenp);
+                        }
+                        break;
                     default:
                         break;
                 }
@@ -214,10 +227,10 @@ static id lc_spoofed_gestalt_value(NSString *key) {
         return cfg.deviceName;
     }
     if ([key isEqualToString:@"ProductVersion"] || [key isEqualToString:@"mZfUC7qo4pURNhyMHZ62RQ"]) {
-        return cfg.systemVersion;
+        return lc_should_spoof_os_version(cfg) ? cfg.systemVersion : nil;
     }
     if ([key isEqualToString:@"BuildVersion"] || [key isEqualToString:@"m+FD6mX8VTIwyWEZoHUEQg"]) {
-        return cfg.buildVersion;
+        return (lc_should_spoof_os_version(cfg) && cfg.buildVersion.length > 0) ? cfg.buildVersion : nil;
     }
     if ([key isEqualToString:@"MarketingProductName"]) {
         return cfg.deviceDisplayName;
@@ -337,7 +350,7 @@ static id hook_MTLCreateSystemDefaultDevice(void) {
 
 - (NSString *)lcpriv_systemVersion {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofDeviceProfile && cfg.systemVersion.length > 0) {
+    if (lc_should_spoof_os_version(cfg)) {
         return cfg.systemVersion;
     }
     return [self lcpriv_systemVersion];
@@ -358,7 +371,7 @@ static id hook_MTLCreateSystemDefaultDevice(void) {
 
 - (NSOperatingSystemVersion)lcpriv_operatingSystemVersion {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofDeviceProfile && cfg.systemVersion.length > 0) {
+    if (lc_should_spoof_os_version(cfg)) {
         return lc_parse_os_version(cfg.systemVersion);
     }
     return [self lcpriv_operatingSystemVersion];
@@ -366,7 +379,7 @@ static id hook_MTLCreateSystemDefaultDevice(void) {
 
 - (NSString *)lcpriv_operatingSystemVersionString {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofDeviceProfile && cfg.systemVersion.length > 0) {
+    if (lc_should_spoof_os_version(cfg)) {
         return [NSString stringWithFormat:@"Version %@ (Build %@)", cfg.systemVersion, cfg.buildVersion];
     }
     return [self lcpriv_operatingSystemVersionString];
