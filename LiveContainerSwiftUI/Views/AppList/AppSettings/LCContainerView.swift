@@ -306,7 +306,9 @@ struct LCContainerView : View {
             let fm = FileManager.default
             try fm.removeItem(at: container.containerURL)
             if #available(iOS 17.0, *), let webUUID = UUID(uuidString: container.privacyProfile.webDataStoreUUID) {
-                try? await WKWebsiteDataStore.remove(forIdentifier: webUUID)
+                await MainActor.run {
+                    WKWebsiteDataStore.remove(forIdentifier: webUUID) { _ in }
+                }
             }
         } catch {
             errorInfo = error.localizedDescription
@@ -360,7 +362,9 @@ struct LCContainerView : View {
                 try fm.removeItem(at: file)
             }
             if #available(iOS 17.0, *), let webUUID = UUID(uuidString: container.privacyProfile.webDataStoreUUID) {
-                try? await WKWebsiteDataStore.remove(forIdentifier: webUUID)
+                await MainActor.run {
+                    WKWebsiteDataStore.remove(forIdentifier: webUUID) { _ in }
+                }
             }
         } catch {
             errorInfo = error.localizedDescription

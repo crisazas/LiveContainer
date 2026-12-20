@@ -42,11 +42,11 @@ typedef struct {
 } LCIOSVersionPresetC;
 
 static const LCIOSVersionPresetC kLCIOSVersions[] = {
-    {"18.3.1", "22D72",  "24.3.0"},
-    {"18.2.1", "22C161", "24.2.0"},
-    {"18.1.1", "22B91",  "24.1.0"},
-    {"17.7.2", "21H221", "23.6.0"},
-    {"17.6.1", "21G93",  "23.6.0"},
+    {"18.3.1", "22D72",   "24.3.0"},
+    {"18.3",   "22D63",   "24.3.0"},
+    {"18.2.1", "22C161",  "24.2.0"},
+    {"18.1.1", "22B91",   "24.1.0"},
+    {"18.0.1", "22A3370", "24.0.0"},
 };
 
 static uint64_t lc_fnv1a_64(const char *str) {
@@ -183,14 +183,14 @@ void LCPrivacyConfigInit(NSString *containerFolderName, NSDictionary *containerI
     cfg.spoofedIDFA = lc_str_default(pdict, @"spoofedIDFA", lc_deterministic_uuid(seed, 0x1DFAULL));
     cfg.denyATTTracking = lc_bool_default(pdict, @"denyATTTracking", YES);
 
-    // Locale & Timezone: ON by default
-    cfg.spoofLocaleAndTimezone = lc_bool_default(pdict, @"spoofLocaleAndTimezone", YES);
+    // Locale & Timezone: manual (default OFF so direct connections match real IP)
+    cfg.spoofLocaleAndTimezone = lc_bool_default(pdict, @"spoofLocaleAndTimezone", NO);
     cfg.timezoneIdentifier = lc_str_default(pdict, @"timezoneIdentifier", @"America/New_York");
     cfg.localeIdentifier = lc_str_default(pdict, @"localeIdentifier", @"en_US");
     cfg.languageCode = lc_str_default(pdict, @"languageCode", @"en-US");
 
-    // Privacy Firewall: ON by default
-    cfg.isolatePasteboard = lc_bool_default(pdict, @"isolatePasteboard", YES);
+    // Privacy Firewall: clipboard OFF by default; GPS & TCC ON by default
+    cfg.isolatePasteboard = lc_bool_default(pdict, @"isolatePasteboard", NO);
     cfg.spoofLocation = lc_bool_default(pdict, @"spoofLocation", YES);
     cfg.fakeLatitude = [pdict[@"fakeLatitude"] isKindOfClass:NSNumber.class] ? [pdict[@"fakeLatitude"] doubleValue] : 40.7128;
     cfg.fakeLongitude = [pdict[@"fakeLongitude"] isKindOfClass:NSNumber.class] ? [pdict[@"fakeLongitude"] doubleValue] : -74.0060;

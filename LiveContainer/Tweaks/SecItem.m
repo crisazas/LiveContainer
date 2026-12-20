@@ -29,9 +29,15 @@ OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     NSMutableDictionary *attributesCopy = ((__bridge NSDictionary *)attributes).mutableCopy;
     attributesCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     // for keychain deletion in LCUI
-    attributesCopy[@"alis"] = containerId;
+    if (containerId.length > 0) {
+        attributesCopy[@"alis"] = containerId;
+    }
     
     OSStatus status = orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
+    if (status == errSecParam && containerId.length > 0) {
+        [attributesCopy removeObjectForKey:@"alis"];
+        status = orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
+    }
     if(status == errSecParam) {
         return orig_SecItemAdd(attributes, result);
     }
@@ -46,7 +52,7 @@ OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
         queryCopy[@"alis"] = containerId;
     }
     OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
-    if (status == errSecParam && containerId.length > 0) {
+    if ((status == errSecParam || status == errSecItemNotFound) && containerId.length > 0) {
         [queryCopy removeObjectForKey:@"alis"];
         status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
     }
@@ -69,7 +75,7 @@ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUp
     attrCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
 
     OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
-    if (status == errSecParam && containerId.length > 0) {
+    if ((status == errSecParam || status == errSecItemNotFound) && containerId.length > 0) {
         [queryCopy removeObjectForKey:@"alis"];
         status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
     }
@@ -88,7 +94,7 @@ OSStatus new_SecItemDelete(CFDictionaryRef query){
         queryCopy[@"alis"] = containerId;
     }
     OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
-    if (status == errSecParam && containerId.length > 0) {
+    if ((status == errSecParam || status == errSecItemNotFound) && containerId.length > 0) {
         [queryCopy removeObjectForKey:@"alis"];
         status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
     }

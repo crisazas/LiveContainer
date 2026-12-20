@@ -17,6 +17,7 @@ struct LCPrivacyProfileView: View {
     @State private var lonText: String = ""
     @State private var idfvText: String = ""
     @State private var idfaText: String = ""
+    @State private var isBatchUpdating: Bool = false
 
     var body: some View {
         Form {
@@ -47,7 +48,9 @@ struct LCPrivacyProfileView: View {
                                 Text("\(preset.displayName) (\(preset.id))").tag(preset.id)
                             }
                         }
-                        .onChange(of: container.privacyProfile.devicePresetId) { _ in onSave() }
+                        .onChange(of: container.privacyProfile.devicePresetId) { _ in
+                            if !isBatchUpdating { onSave() }
+                        }
 
                         Picker("Versión de iOS", selection: $container.privacyProfile.systemVersion) {
                             ForEach(LCIOSVersionPreset.catalog) { ver in
@@ -55,9 +58,11 @@ struct LCPrivacyProfileView: View {
                             }
                         }
                         .onChange(of: container.privacyProfile.systemVersion) { newVer in
-                            let preset = LCIOSVersionPreset.find(newVer)
-                            container.privacyProfile.applyIOSVersionPreset(preset)
-                            onSave()
+                            if !isBatchUpdating {
+                                let preset = LCIOSVersionPreset.find(newVer)
+                                container.privacyProfile.applyIOSVersionPreset(preset)
+                                onSave()
+                            }
                         }
 
                         HStack {
@@ -94,10 +99,12 @@ struct LCPrivacyProfileView: View {
                 Section {
                     Toggle("Falsear IDFV (Vendor ID)", isOn: $container.spoofIdentifierForVendor)
                         .onChange(of: container.spoofIdentifierForVendor) { _ in
-                            if let idfv = container.spoofedIdentifier {
-                                idfvText = idfv
+                            if !isBatchUpdating {
+                                if let idfv = container.spoofedIdentifier {
+                                    idfvText = idfv
+                                }
+                                onSave()
                             }
-                            onSave()
                         }
 
                     if container.spoofIdentifierForVendor {
@@ -204,7 +211,7 @@ struct LCPrivacyProfileView: View {
                 } header: {
                     Text("Región, Zona Horaria e Idioma")
                 } footer: {
-                    Text("Alinea la zona horaria y el idioma con la ubicación de tu proxy para máxima coherencia.")
+                    Text("Desactivado por defecto para coincidir con tu IP real sin proxy. Actívalo manualmente cuando uses un proxy en otro país.")
                 }
 
                 // MARK: - Privacy Firewall (Clipboard, GPS, TCC)
@@ -267,9 +274,7 @@ struct LCPrivacyProfileView: View {
                             let oldId = container.privacyProfile.webDataStoreUUID
                             container.privacyProfile.webDataStoreUUID = UUID().uuidString
                             onSave()
-                            if #available(iOS 17.0, *), let oldUUID = UUID(uuidString: oldId) {
-                                Task { try? await WKWebsiteDataStore.remove(forIdentifier: oldUUID) }
-                            }
+                            removeWebDataStoreSafely(oldId)
                         } label: {
                             Label("Rotar almacenamiento WebKit", systemImage: "arrow.triangle.2.circlepath")
                         }
@@ -414,15 +419,23 @@ struct LCPrivacyProfileView: View {
         }
     }
 
+    private func removeWebDataStoreSafely(_ uuidString: String) {
+        if #available(iOS 17.0, *), let oldUUID = UUID(uuidString: uuidString) {
+            DispatchQueue.main.async {
+                WKWebsiteDataStore.remove(forIdentifier: oldUUID) { _ in }
+            }
+        }
+    }
+
     private func randomizeAll() {
         let oldWebId = container.privacyProfile.webDataStoreUUID
+        isBatchUpdating = true
         container.privacyProfile.randomizeIdentity()
         container.spoofIdentifierForVendor = true
         container.spoofedIdentifier = UUID().uuidString
         syncTextFields()
+        isBatchUpdating = false
         onSave()
-        if #available(iOS 17.0, *), let oldUUID = UUID(uuidString: oldWebId) {
-            Task { try? await WKWebsiteDataStore.remove(forIdentifier: oldUUID) }
-        }
+        removeWebDataStoreSafely(oldWebId)
     }
 }

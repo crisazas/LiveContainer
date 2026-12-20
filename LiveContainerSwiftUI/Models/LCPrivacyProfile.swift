@@ -46,10 +46,10 @@ struct LCIOSVersionPreset: Identifiable, Hashable {
 
     static let catalog: [LCIOSVersionPreset] = [
         LCIOSVersionPreset(id: "18.3.1", buildVersion: "22D72", darwinRelease: "24.3.0"),
+        LCIOSVersionPreset(id: "18.3",   buildVersion: "22D63", darwinRelease: "24.3.0"),
         LCIOSVersionPreset(id: "18.2.1", buildVersion: "22C161", darwinRelease: "24.2.0"),
         LCIOSVersionPreset(id: "18.1.1", buildVersion: "22B91", darwinRelease: "24.1.0"),
-        LCIOSVersionPreset(id: "17.7.2", buildVersion: "21H221", darwinRelease: "23.6.0"),
-        LCIOSVersionPreset(id: "17.6.1", buildVersion: "21G93", darwinRelease: "23.6.0"),
+        LCIOSVersionPreset(id: "18.0.1", buildVersion: "22A3370", darwinRelease: "24.0.0"),
     ]
 
     static func find(_ version: String) -> LCIOSVersionPreset {
@@ -129,14 +129,14 @@ struct LCPrivacyProfile: Equatable {
     var spoofedIDFA: String = UUID().uuidString
     var denyATTTracking: Bool = true
 
-    // Locale & Timezone (default ON)
-    var spoofLocaleAndTimezone: Bool = true
+    // Locale & Timezone (manual: default OFF so direct connections match real IP)
+    var spoofLocaleAndTimezone: Bool = false
     var timezoneIdentifier: String = "America/New_York"
     var localeIdentifier: String = "en_US"
     var languageCode: String = "en-US"
 
-    // Privacy Firewall (default ON)
-    var isolatePasteboard: Bool = true
+    // Privacy Firewall (clipboard OFF by default; GPS & TCC ON by default)
+    var isolatePasteboard: Bool = false
     var spoofLocation: Bool = true
     var fakeLatitude: Double = 40.7128
     var fakeLongitude: Double = -74.0060
@@ -283,6 +283,7 @@ struct LCPrivacyProfile: Equatable {
     }
 
     mutating func applyRegionPreset(_ preset: LCRegionPreset) {
+        spoofLocaleAndTimezone = true
         timezoneIdentifier = preset.timezoneIdentifier
         localeIdentifier = preset.localeIdentifier
         languageCode = preset.languageCode
