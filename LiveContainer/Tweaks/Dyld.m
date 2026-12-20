@@ -133,15 +133,25 @@ void hideLiveContainerImageCallback(const struct mach_header* header, intptr_t v
         strstr(info.dli_fname, "CydiaSubstrate") != 0 ||
         strstr(info.dli_fname, "LiveContainerShared") != 0 ||
         strstr(info.dli_fname, "SideStoreSupport") != 0) {
-        char fakePath[PATH_MAX];
-        snprintf(fakePath, sizeof(fakePath), "/usr/lib/%p.dylib", header);
-        kern_return_t ret = vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, PATH_MAX, false, PROT_READ | PROT_WRITE);
-        if(ret != KERN_SUCCESS) {
-            os_thread_self_restrict_tpro_to_rw();
-        }
-        strcpy((char *)info.dli_fname, fakePath);
-        if(ret != KERN_SUCCESS) {
-            os_thread_self_restrict_tpro_to_ro();
+        const char *fakePath = "/usr/lib/libSystem.B.dylib";
+        size_t origLen = strlen(info.dli_fname);
+        size_t copyLen = strlen(fakePath);
+        if (origLen > 0) {
+            size_t writeCap = origLen + 1;
+            kern_return_t ret = vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, writeCap, false, PROT_READ | PROT_WRITE);
+            if (ret != KERN_SUCCESS) {
+                os_thread_self_restrict_tpro_to_rw();
+            }
+            if (copyLen <= origLen) {
+                strlcpy((char *)info.dli_fname, fakePath, writeCap);
+            } else {
+                strlcpy((char *)info.dli_fname, "/usr/lib/dyld", writeCap);
+            }
+            if (ret == KERN_SUCCESS) {
+                vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, writeCap, false, PROT_READ);
+            } else {
+                os_thread_self_restrict_tpro_to_ro();
+            }
         }
     }
 }

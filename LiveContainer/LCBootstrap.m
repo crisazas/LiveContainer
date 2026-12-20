@@ -302,6 +302,25 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
         if (checkJITEnabled()) init_bypassDyldLibValidation();
     }
     DyldHooksInit(false, true, 0);
+    if (guestContainerInfo) {
+        NSString *parentPath = request[@"parentContainerPath"];
+        NSString *extFolderName = (parentPath.length > 0 ? parentPath.lastPathComponent : homePath.lastPathComponent) ?: @"default";
+        LCPrivacyConfigInit(extFolderName, guestContainerInfo);
+        LCPrivacyRuntimeConfig *extPrivacyCfg = [LCPrivacyRuntimeConfig shared];
+        if (extPrivacyCfg.enabled) {
+            if (extPrivacyCfg.spoofIDFV && extPrivacyCfg.spoofedIDFV.length > 0) {
+                NSUUID *idForVendorUUID = [[NSUUID alloc] initWithUUIDString:extPrivacyCfg.spoofedIDFV];
+                if (idForVendorUUID) {
+                    IDFVHookInit(idForVendorUUID);
+                }
+            }
+            LCDeviceSpoofHooksInit();
+            LCPrivacyFirewallHooksInit();
+            LCNetworkProxyHooksInit();
+            LCWebViewPrivacyHooksInit();
+            LCStealthHooksInit(bundlePath, homePath);
+        }
+    }
     appMainImageIndex = _dyld_image_count();
     __block void *handle = NULL;
     void (^load)(void) = ^{
@@ -319,6 +338,9 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
         return error ? @(error) : @"Unable to load the guest extension";
     }
     appExecutableHandle = handle;
+    if (guestContainerInfo && [LCPrivacyRuntimeConfig shared].enabled) {
+        LCPrivacyApplyAllLateClassHooks();
+    }
     
     appMain = getAppEntryPoint(handle);
     if (!appMain) {
@@ -739,6 +761,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return appError;
     }
     NSLog(@"[LCBootstrap] loaded bundle");
+
+    // Re-run late class hooks after bundle load in case additional frameworks were dynamically linked
+    if (!isSideStore && privacyCfg.enabled) {
+        LCPrivacyApplyAllLateClassHooks();
+    }
 
     // Find main()
     appMain = getAppEntryPoint(appHandle);

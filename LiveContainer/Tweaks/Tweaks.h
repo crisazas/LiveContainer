@@ -29,6 +29,7 @@ void GuestExtensionHooksInit(void);
 @property (nonatomic, copy) NSString *devicePresetId;      // e.g. "iPhone16,1"
 @property (nonatomic, copy) NSString *deviceDisplayName;   // e.g. "iPhone 15 Pro"
 @property (nonatomic, copy) NSString *hwModel;             // e.g. "D83AP"
+@property (nonatomic, copy) NSString *socId;               // e.g. "T8130"
 @property (nonatomic, copy) NSString *gpuName;             // e.g. "Apple A17 Pro GPU"
 @property (nonatomic, assign) NSInteger cpuCount;
 @property (nonatomic, assign) uint64_t memoryBytes;
@@ -39,6 +40,7 @@ void GuestExtensionHooksInit(void);
 @property (nonatomic, copy) NSString *systemVersion;       // e.g. "18.3.1"
 @property (nonatomic, copy) NSString *buildVersion;        // e.g. "22D72"
 @property (nonatomic, copy) NSString *darwinRelease;       // e.g. "24.3.0"
+@property (nonatomic, copy) NSString *xnuVersionString;    // full Darwin Kernel Version string
 @property (nonatomic, assign) BOOL spoofMetalGPU;
 @property (nonatomic, assign) BOOL spoofMobileGestalt;
 @property (nonatomic, assign) BOOL spoofSysctlAndUname;

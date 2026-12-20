@@ -302,9 +302,9 @@ struct LCContainerView : View {
             return
         }
         do {
+            LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: container.privacyProfile.webDataStoreUUID, containerURL: container.containerURL)
             let fm = FileManager.default
             try fm.removeItem(at: container.containerURL)
-            LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: container.privacyProfile.webDataStoreUUID)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
@@ -349,6 +349,7 @@ struct LCContainerView : View {
             return
         }
         do {
+            LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: container.privacyProfile.webDataStoreUUID, containerURL: container.containerURL)
             let fm = FileManager.default
             for file in try fm.contentsOfDirectory(at: container.containerURL, includingPropertiesForKeys: nil) {
                 if file.lastPathComponent == "LCContainerInfo.plist" {
@@ -356,7 +357,6 @@ struct LCContainerView : View {
                 }
                 try fm.removeItem(at: file)
             }
-            LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: container.privacyProfile.webDataStoreUUID)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true

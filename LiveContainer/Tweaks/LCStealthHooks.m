@@ -30,6 +30,9 @@
 #ifndef CS_OPS_ENTITLEMENTS_BLOB
 #define CS_OPS_ENTITLEMENTS_BLOB 7
 #endif
+#ifndef CS_OPS_DER_ENTITLEMENTS_BLOB
+#define CS_OPS_DER_ENTITLEMENTS_BLOB 16
+#endif
 #ifndef CS_OPS_IDENTITY
 #define CS_OPS_IDENTITY 11
 #endif
@@ -80,17 +83,22 @@ static bool lc_is_hidden_env_key(const char *name) {
            strcmp(name, "DYLD_LIBRARY_PATH") == 0;
 }
 
+static bool lc_caller_is_guest(void *callerAddr) {
+    if (gGuestBundlePathBuf[0] == '\0' || !orig_dladdr || !callerAddr) return false;
+    Dl_info ci;
+    if (orig_dladdr(callerAddr, &ci) != 0 && ci.dli_fname) {
+        return strstr(ci.dli_fname, gGuestBundlePathBuf) != NULL;
+    }
+    return false;
+}
+
 static char *hook_getenv(const char *name) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.stealthProcessAndPaths && gGuestBundlePathBuf[0] != '\0' && lc_is_hidden_env_key(name)) {
+    if (cfg.enabled && cfg.stealthProcessAndPaths && lc_is_hidden_env_key(name)) {
         // Positive check: ONLY hide LC_*/LP_*/DYLD_* from callers inside the guest app bundle.
-        // Never interfere with TweakLoader, SideStoreSupport, LiveContainerShared (even if renamed by dyld hiding), or Apple frameworks.
-        void *caller = __builtin_return_address(0);
-        Dl_info ci;
-        if (orig_dladdr && orig_dladdr(caller, &ci) != 0 && ci.dli_fname) {
-            if (strstr(ci.dli_fname, gGuestBundlePathBuf) != NULL) {
-                return NULL;
-            }
+        // Never interfere with TweakLoader, SideStoreSupport, LiveContainerShared, or Apple frameworks.
+        if (lc_caller_is_guest(__builtin_return_address(0))) {
+            return NULL;
         }
     }
     return orig_getenv ? orig_getenv(name) : NULL;
@@ -187,6 +195,7 @@ static int hook_dladdr(const void *addr, Dl_info *info) {
 #pragma mark - Entitlements & Code Signing Hooks
 
 static CFTypeRef (*orig_SecTaskCopyValueForEntitlement)(void *task, CFStringRef entitlement, CFErrorRef *error) = NULL;
+static CFDictionaryRef (*orig_SecTaskCopyValuesForEntitlements)(void *task, CFArrayRef entitlements, CFErrorRef *error) = NULL;
 static CFStringRef (*orig_SecTaskCopySigningIdentifier)(void *task, CFErrorRef *error) = NULL;
 static CFStringRef (*orig_SecTaskCopyTeamIdentifier)(void *task, CFErrorRef *error) = NULL;
 static int (*orig_csops)(pid_t pid, unsigned int ops, void *useraddr, size_t usersize) = csops;
@@ -194,7 +203,8 @@ static int (*orig_csops_audittoken)(pid_t pid, unsigned int ops, void *useraddr,
 
 static CFTypeRef hook_SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofEntitlementsAndSigning && entitlement) {
+    if (cfg.enabled && cfg.spoofEntitlementsAndSigning && entitlement &&
+        lc_caller_is_guest(__builtin_return_address(0))) {
         NSString *key = (__bridge NSString *)entitlement;
         if ([key isEqualToString:@"get-task-allow"]) {
             if (error) *error = NULL;
@@ -205,13 +215,40 @@ static CFTypeRef hook_SecTaskCopyValueForEntitlement(void *task, CFStringRef ent
             if (error) *error = NULL;
             return CFBridgingRetain(val);
         }
+        // Do not fall through to LiveContainer's host entitlements for guest callers
+        if (gGuestEntitlements.count > 0) {
+            if (error) *error = NULL;
+            return NULL;
+        }
     }
     return orig_SecTaskCopyValueForEntitlement ? orig_SecTaskCopyValueForEntitlement(task, entitlement, error) : NULL;
 }
 
+static CFDictionaryRef hook_SecTaskCopyValuesForEntitlements(void *task, CFArrayRef entitlements, CFErrorRef *error) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (cfg.enabled && cfg.spoofEntitlementsAndSigning && entitlements && gGuestEntitlements.count > 0 &&
+        lc_caller_is_guest(__builtin_return_address(0))) {
+        if (error) *error = NULL;
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSArray *keys = (__bridge NSArray *)entitlements;
+        for (id k in keys) {
+            if (![k isKindOfClass:NSString.class]) continue;
+            NSString *ks = (NSString *)k;
+            if ([ks isEqualToString:@"get-task-allow"]) {
+                out[ks] = @NO;
+            } else if (gGuestEntitlements[ks]) {
+                out[ks] = gGuestEntitlements[ks];
+            }
+        }
+        return (CFDictionaryRef)CFBridgingRetain([out copy]);
+    }
+    return orig_SecTaskCopyValuesForEntitlements ? orig_SecTaskCopyValuesForEntitlements(task, entitlements, error) : NULL;
+}
+
 static CFStringRef hook_SecTaskCopySigningIdentifier(void *task, CFErrorRef *error) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofEntitlementsAndSigning && gGuestBundleId.length > 0) {
+    if (cfg.enabled && cfg.spoofEntitlementsAndSigning && gGuestBundleId.length > 0 &&
+        lc_caller_is_guest(__builtin_return_address(0))) {
         if (error) *error = NULL;
         return (CFStringRef)CFBridgingRetain(gGuestBundleId);
     }
@@ -220,7 +257,8 @@ static CFStringRef hook_SecTaskCopySigningIdentifier(void *task, CFErrorRef *err
 
 static CFStringRef hook_SecTaskCopyTeamIdentifier(void *task, CFErrorRef *error) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofEntitlementsAndSigning && gGuestTeamId.length > 0) {
+    if (cfg.enabled && cfg.spoofEntitlementsAndSigning && gGuestTeamId.length > 0 &&
+        lc_caller_is_guest(__builtin_return_address(0))) {
         if (error) *error = NULL;
         return (CFStringRef)CFBridgingRetain(gGuestTeamId);
     }
@@ -271,6 +309,11 @@ static int lc_handle_csops(pid_t pid, unsigned int ops, void *useraddr, size_t u
         NSData *xmlData = [gGuestEntitlementsXML dataUsingEncoding:NSUTF8StringEncoding];
         return lc_write_cs_blob(0xfade7171, xmlData.bytes, xmlData.length, useraddr, usersize);
     }
+    if (ops == CS_OPS_DER_ENTITLEMENTS_BLOB) {
+        // Hide host LiveContainer DER entitlements; callers fall back cleanly to CS_OPS_ENTITLEMENTS_BLOB
+        errno = ENOENT;
+        return -1;
+    }
     return origRet;
 }
 
@@ -316,7 +359,20 @@ static void lc_load_guest_entitlements(NSString *guestBundlePath) {
         }
     }
     if (teamId.length == 0) {
-        teamId = @"APPLE00001";
+        // Deterministic realistic 10-char Apple Team ID derived from guest bundle ID
+        static const char kTeamChars[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        uint64_t h = 14695981039346656037ULL;
+        const char *s = (gGuestBundleId.length > 0 ? gGuestBundleId : @"com.apple.app").UTF8String;
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            h ^= (uint64_t)(*p);
+            h *= 1099511628211ULL;
+        }
+        char tidBuf[11] = {0};
+        for (int i = 0; i < 10; i++) {
+            h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 27;
+            tidBuf[i] = kTeamChars[h % (sizeof(kTeamChars) - 1)];
+        }
+        teamId = @(tidBuf);
     }
     gGuestTeamId = teamId;
 
@@ -335,9 +391,13 @@ static void lc_load_guest_entitlements(NSString *guestBundlePath) {
         if ([parsed[arrKey] isKindOfClass:NSArray.class]) {
             NSMutableArray *filtered = [NSMutableArray array];
             for (id item in (NSArray *)parsed[arrKey]) {
-                if ([item isKindOfClass:NSString.class] &&
-                    [[(NSString *)item lowercaseString] containsString:@"livecontainer"]) {
-                    continue;
+                if ([item isKindOfClass:NSString.class]) {
+                    NSString *lc = [(NSString *)item lowercaseString];
+                    if ([lc containsString:@"livecontainer"] ||
+                        [lc containsString:@"sidestore"] ||
+                        [lc containsString:@"altstore"]) {
+                        continue;
+                    }
                 }
                 [filtered addObject:item];
             }
@@ -409,6 +469,10 @@ void LCStealthHooksInit(NSString *guestBundlePath, NSString *guestHomePath) {
         orig_SecTaskCopyValueForEntitlement = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
         if (orig_SecTaskCopyValueForEntitlement) {
             litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, orig_SecTaskCopyValueForEntitlement, hook_SecTaskCopyValueForEntitlement, nil);
+        }
+        orig_SecTaskCopyValuesForEntitlements = dlsym(RTLD_DEFAULT, "SecTaskCopyValuesForEntitlements");
+        if (orig_SecTaskCopyValuesForEntitlements) {
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, orig_SecTaskCopyValuesForEntitlements, hook_SecTaskCopyValuesForEntitlements, nil);
         }
         orig_SecTaskCopySigningIdentifier = dlsym(RTLD_DEFAULT, "SecTaskCopySigningIdentifier");
         if (orig_SecTaskCopySigningIdentifier) {

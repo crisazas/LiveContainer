@@ -3,18 +3,21 @@
 //  LiveContainerShared
 //
 //  Per-container proxy enforcement across 3 layers (JIT-less compatible):
-//   1. iOS 17+ NWProxyConfig builder for WKWebsiteDataStore.proxyConfigurations
-//   2. NSURLSessionConfiguration proxy dictionary injection (CFNetwork)
-//   3. BSD socket connect() SOCKS5 / HTTP CONNECT tunnel for native stacks
+//   1. iOS 17+ NWProxyConfig builder (fail-closed) for WKWebsiteDataStore & NSURLSessionConfiguration
+//   2. NSURLSessionConfiguration proxy dictionary + Accept-Language parity (CFNetwork)
+//   3. BSD socket connect() SOCKS5/HTTP CONNECT tunnel + UDP/QUIC leak blocker
 //
 
 @import Foundation;
 @import ObjectiveC;
+#include <objc/message.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <os/lock.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -43,11 +46,13 @@ id LCCreateNWProxyConfigIfAvailable(void) {
         typedef void *(*fn_proxy_create_socksv5)(void *endpoint);
         typedef void *(*fn_proxy_create_http_connect)(void *endpoint, void *tls_options);
         typedef void (*fn_proxy_set_user_pass)(void *config, const char *username, const char *password);
+        typedef void (*fn_proxy_set_failover_allowed)(void *config, bool failover_allowed);
 
         fn_endpoint_create_host p_endpoint_create = (fn_endpoint_create_host)dlsym(nwHandle, "nw_endpoint_create_host");
         fn_proxy_create_socksv5 p_create_socks5 = (fn_proxy_create_socksv5)dlsym(nwHandle, "nw_proxy_config_create_socksv5");
         fn_proxy_create_http_connect p_create_http = (fn_proxy_create_http_connect)dlsym(nwHandle, "nw_proxy_config_create_http_connect");
         fn_proxy_set_user_pass p_set_auth = (fn_proxy_set_user_pass)dlsym(nwHandle, "nw_proxy_config_set_username_and_password");
+        fn_proxy_set_failover_allowed p_set_failover_allowed = (fn_proxy_set_failover_allowed)dlsym(nwHandle, "nw_proxy_config_set_failover_allowed");
 
         if (!p_endpoint_create) return nil;
 
@@ -77,12 +82,31 @@ id LCCreateNWProxyConfigIfAvailable(void) {
                        cfg.proxyUsername.UTF8String,
                        (cfg.proxyPassword ?: @"").UTF8String);
         }
+        // Explicitly disallow failover to direct IP if proxy is unreachable (fail-closed)
+        if (p_set_failover_allowed) {
+            p_set_failover_allowed((__bridge void *)proxyCfg, false);
+        }
         return proxyCfg;
     }
     return nil;
 }
 
-#pragma mark - NSURLSessionConfiguration Proxy Injection
+#pragma mark - NSURLSessionConfiguration Proxy & Accept-Language Injection
+
+static NSString *lc_cfnetwork_key(const char *symbolName, NSString *fallback) {
+    static void *cfHandle = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cfHandle = dlopen("/System/Library/Frameworks/CFNetwork.framework/CFNetwork", RTLD_LAZY);
+    });
+    if (cfHandle) {
+        CFStringRef *sym = (CFStringRef *)dlsym(cfHandle, symbolName);
+        if (sym && *sym) {
+            return (__bridge NSString *)(*sym);
+        }
+    }
+    return fallback;
+}
 
 static NSDictionary *lc_build_cfnetwork_proxy_dict(void) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
@@ -104,47 +128,81 @@ static NSDictionary *lc_build_cfnetwork_proxy_dict(void) {
         dict[@"HTTPSProxy"] = cfg.proxyHost;
         dict[@"HTTPSPort"] = @(cfg.proxyPort);
         if (cfg.proxyUsername.length > 0) {
-            dict[@"HTTPProxyUsername"] = cfg.proxyUsername;
-            dict[@"HTTPProxyPassword"] = cfg.proxyPassword ?: @"";
+            NSString *userKey = lc_cfnetwork_key("kCFProxyUsernameKey", @"kCFProxyUsernameKey");
+            NSString *passKey = lc_cfnetwork_key("kCFProxyPasswordKey", @"kCFProxyPasswordKey");
+            dict[userKey] = cfg.proxyUsername;
+            dict[passKey] = cfg.proxyPassword ?: @"";
         }
     } else {
         dict[@"SOCKSEnable"] = @YES;
         dict[@"SOCKSProxy"] = cfg.proxyHost;
         dict[@"SOCKSPort"] = @(cfg.proxyPort);
         if (cfg.proxyUsername.length > 0) {
-            dict[@"SOCKSUser"] = cfg.proxyUsername;
-            dict[@"SOCKSPass"] = cfg.proxyPassword ?: @"";
+            NSString *userKey = lc_cfnetwork_key("kCFStreamPropertySOCKSUser", @"kCFStreamPropertySOCKSUser");
+            NSString *passKey = lc_cfnetwork_key("kCFStreamPropertySOCKSPassword", @"kCFStreamPropertySOCKSPassword");
+            dict[userKey] = cfg.proxyUsername;
+            dict[passKey] = cfg.proxyPassword ?: @"";
         }
     }
     return dict;
+}
+
+static NSString *lc_build_accept_language_header(LCPrivacyRuntimeConfig *cfg) {
+    if (!cfg.enabled || !cfg.spoofLocaleAndTimezone || cfg.languageCode.length == 0) return nil;
+    NSString *lang = cfg.languageCode;
+    NSString *base = [lang componentsSeparatedByString:@"-"].firstObject;
+    if (base.length > 0 && ![base isEqualToString:lang]) {
+        return [NSString stringWithFormat:@"%@,%@;q=0.9", lang, base];
+    }
+    return lang;
+}
+
+static void lc_apply_session_config_hooks(NSURLSessionConfiguration *config) {
+    if (!config) return;
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!cfg.enabled) return;
+
+    NSDictionary *proxyDict = lc_build_cfnetwork_proxy_dict();
+    if (proxyDict) {
+        config.connectionProxyDictionary = proxyDict;
+        if (@available(iOS 17.0, *)) {
+            SEL setProxyCfgsSel = NSSelectorFromString(@"setProxyConfigurations:");
+            if ([config respondsToSelector:setProxyCfgsSel]) {
+                id nwProxy = LCCreateNWProxyConfigIfAvailable();
+                if (nwProxy) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(config, setProxyCfgsSel, @[nwProxy]);
+                }
+            }
+        }
+    }
+
+    NSString *acceptLang = lc_build_accept_language_header(cfg);
+    if (acceptLang.length > 0) {
+        NSMutableDictionary *headers = config.HTTPAdditionalHeaders ? [config.HTTPAdditionalHeaders mutableCopy] : [NSMutableDictionary dictionary];
+        if (!headers[@"Accept-Language"] && !headers[@"accept-language"]) {
+            headers[@"Accept-Language"] = acceptLang;
+            config.HTTPAdditionalHeaders = [headers copy];
+        }
+    }
 }
 
 @implementation NSURLSessionConfiguration (LCPrivacyProxy)
 
 + (NSURLSessionConfiguration *)lcpriv_defaultSessionConfiguration {
     NSURLSessionConfiguration *config = [self lcpriv_defaultSessionConfiguration];
-    NSDictionary *proxyDict = lc_build_cfnetwork_proxy_dict();
-    if (proxyDict) {
-        config.connectionProxyDictionary = proxyDict;
-    }
+    lc_apply_session_config_hooks(config);
     return config;
 }
 
 + (NSURLSessionConfiguration *)lcpriv_ephemeralSessionConfiguration {
     NSURLSessionConfiguration *config = [self lcpriv_ephemeralSessionConfiguration];
-    NSDictionary *proxyDict = lc_build_cfnetwork_proxy_dict();
-    if (proxyDict) {
-        config.connectionProxyDictionary = proxyDict;
-    }
+    lc_apply_session_config_hooks(config);
     return config;
 }
 
 + (NSURLSessionConfiguration *)lcpriv_backgroundSessionConfigurationWithIdentifier:(NSString *)identifier {
     NSURLSessionConfiguration *config = [self lcpriv_backgroundSessionConfigurationWithIdentifier:identifier];
-    NSDictionary *proxyDict = lc_build_cfnetwork_proxy_dict();
-    if (proxyDict) {
-        config.connectionProxyDictionary = proxyDict;
-    }
+    lc_apply_session_config_hooks(config);
     return config;
 }
 
@@ -163,6 +221,18 @@ static NSDictionary *lc_build_cfnetwork_proxy_dict(void) {
         return;
     }
     [self lcpriv_setConnectionProxyDictionary:dict];
+}
+
+- (void)lcpriv_setProxyConfigurations:(NSArray *)configs {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (cfg.hasActiveProxyEndpoint || lc_should_sinkhole_killswitch(cfg)) {
+        id nwProxy = LCCreateNWProxyConfigIfAvailable();
+        if (nwProxy) {
+            [self lcpriv_setProxyConfigurations:@[nwProxy]];
+            return;
+        }
+    }
+    [self lcpriv_setProxyConfigurations:configs];
 }
 
 @end
@@ -198,20 +268,25 @@ static void *hook_nw_connection_create(void *endpoint, void *parameters) {
     return orig_nw_connection_create ? orig_nw_connection_create(endpoint, parameters) : NULL;
 }
 
-#pragma mark - BSD Socket connect() Tunneling (SOCKS5 & HTTP CONNECT)
+#pragma mark - BSD Socket connect() Tunneling & UDP Leak Blocker
 
 static int (*orig_connect)(int, const struct sockaddr *, socklen_t) = connect;
+static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = sendto;
+static ssize_t (*orig_sendmsg)(int, const struct msghdr *, int) = sendmsg;
+
+static bool lc_is_bypass_ipv4(uint32_t ipHostOrder) {
+    // 127.0.0.0/8 (loopback), 0.0.0.0/8, 169.254.0.0/16 (link-local)
+    if ((ipHostOrder & 0xFF000000U) == 0x7F000000U) return true;
+    if ((ipHostOrder & 0xFF000000U) == 0x00000000U) return true;
+    if ((ipHostOrder & 0xFFFF0000U) == 0xA9FE0000U) return true;
+    return false;
+}
 
 static bool lc_is_bypass_address(const struct sockaddr *addr) {
     if (!addr) return true;
     if (addr->sa_family == AF_INET) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-        uint32_t ip = ntohl(sin->sin_addr.s_addr);
-        // 127.0.0.0/8 (loopback), 0.0.0.0/8, 169.254.0.0/16 (link-local)
-        if ((ip & 0xFF000000U) == 0x7F000000U) return true;
-        if ((ip & 0xFF000000U) == 0x00000000U) return true;
-        if ((ip & 0xFFFF0000U) == 0xA9FE0000U) return true;
-        return false;
+        return lc_is_bypass_ipv4(ntohl(sin->sin_addr.s_addr));
     } else if (addr->sa_family == AF_INET6) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
         if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) ||
@@ -219,9 +294,21 @@ static bool lc_is_bypass_address(const struct sockaddr *addr) {
             IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
             return true;
         }
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            uint32_t mapped = 0;
+            memcpy(&mapped, &sin6->sin6_addr.s6_addr[12], 4);
+            return lc_is_bypass_ipv4(ntohl(mapped));
+        }
         return false;
     }
     // Bypass AF_UNIX, AF_SYSTEM, etc.
+    return true;
+}
+
+static bool lc_should_block_udp(LCPrivacyRuntimeConfig *cfg, const struct sockaddr *dest) {
+    if (!cfg.enabled || !cfg.proxyEnabled) return false;
+    if (!cfg.hasActiveProxyEndpoint && !cfg.blockWithoutProxy) return false;
+    if (!dest || lc_is_bypass_address(dest)) return false;
     return true;
 }
 
@@ -249,6 +336,89 @@ static ssize_t lc_recv_all(int fd, uint8_t *buf, size_t len) {
         got += (size_t)n;
     }
     return (ssize_t)got;
+}
+
+// Cached proxy DNS resolution (60s TTL) to avoid per-socket blocking getaddrinfo()
+static os_unfair_lock gProxyDnsLock = OS_UNFAIR_LOCK_INIT;
+static bool gProxyHasV4 = false;
+static bool gProxyHasV6 = false;
+static struct sockaddr_in gProxyAddrV4;
+static struct sockaddr_in6 gProxyAddrV6;
+static time_t gProxyDnsExpiry = 0;
+
+static bool lc_resolve_proxy_address(LCPrivacyRuntimeConfig *cfg, int targetFamily,
+                                     int fd, struct sockaddr_storage *outAddr, socklen_t *outLen) {
+    time_t now = time(NULL);
+    bool haveV4 = false, haveV6 = false;
+    struct sockaddr_in v4 = {0};
+    struct sockaddr_in6 v6 = {0};
+
+    os_unfair_lock_lock(&gProxyDnsLock);
+    bool valid = (gProxyDnsExpiry > now) && (gProxyHasV4 || gProxyHasV6);
+    if (valid) {
+        haveV4 = gProxyHasV4;
+        haveV6 = gProxyHasV6;
+        v4 = gProxyAddrV4;
+        v6 = gProxyAddrV6;
+    }
+    os_unfair_lock_unlock(&gProxyDnsLock);
+
+    if (!valid) {
+        struct addrinfo hints = {0};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        char portStr[16];
+        snprintf(portStr, sizeof(portStr), "%ld", (long)cfg.proxyPort);
+
+        struct addrinfo *res = NULL;
+        if (getaddrinfo(cfg.proxyHost.UTF8String, portStr, &hints, &res) != 0 || !res) {
+            return false;
+        }
+        for (struct addrinfo *p = res; p; p = p->ai_next) {
+            if (p->ai_family == AF_INET && !haveV4 && p->ai_addrlen >= sizeof(struct sockaddr_in)) {
+                memcpy(&v4, p->ai_addr, sizeof(struct sockaddr_in));
+                haveV4 = true;
+            } else if (p->ai_family == AF_INET6 && !haveV6 && p->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+                memcpy(&v6, p->ai_addr, sizeof(struct sockaddr_in6));
+                haveV6 = true;
+            }
+        }
+        freeaddrinfo(res);
+        if (!haveV4 && !haveV6) return false;
+
+        os_unfair_lock_lock(&gProxyDnsLock);
+        gProxyHasV4 = haveV4;
+        gProxyHasV6 = haveV6;
+        gProxyAddrV4 = v4;
+        gProxyAddrV6 = v6;
+        gProxyDnsExpiry = now + 60;
+        os_unfair_lock_unlock(&gProxyDnsLock);
+    }
+
+    memset(outAddr, 0, sizeof(*outAddr));
+    if (targetFamily == AF_INET && haveV4) {
+        memcpy(outAddr, &v4, sizeof(v4));
+        *outLen = sizeof(v4);
+        return true;
+    }
+    if (targetFamily == AF_INET6 && haveV6) {
+        memcpy(outAddr, &v6, sizeof(v6));
+        *outLen = sizeof(v6);
+        return true;
+    }
+    if (targetFamily == AF_INET6 && haveV4) {
+        int v6only = 0;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)outAddr;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = v4.sin_port;
+        sin6->sin6_addr.s6_addr[10] = 0xFF;
+        sin6->sin6_addr.s6_addr[11] = 0xFF;
+        memcpy(&sin6->sin6_addr.s6_addr[12], &v4.sin_addr, 4);
+        *outLen = sizeof(struct sockaddr_in6);
+        return true;
+    }
+    return false;
 }
 
 static bool lc_socks5_handshake(int fd, const struct sockaddr *target, LCPrivacyRuntimeConfig *cfg) {
@@ -358,28 +528,73 @@ static bool lc_http_connect_handshake(int fd, const struct sockaddr *target, LCP
     NSData *reqData = [reqStr dataUsingEncoding:NSUTF8StringEncoding];
     if (lc_send_all(fd, reqData.bytes, reqData.length) < 0) return false;
 
-    char resp[1024];
-    size_t total = 0;
+    // Read response headers without consuming post-header tunnel payload using MSG_PEEK
+    char resp[2048];
+    size_t consumed = 0;
     bool foundEnd = false;
-    while (total < sizeof(resp) - 1) {
-        ssize_t n = recv(fd, resp + total, 1, 0);
+    while (consumed < sizeof(resp) - 1) {
+        char peekBuf[2048];
+        ssize_t n = recv(fd, peekBuf, sizeof(resp) - 1 - consumed, MSG_PEEK);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             return false;
         }
-        total += (size_t)n;
-        resp[total] = '\0';
-        if (total >= 4 && strstr(resp, "\r\n\r\n") != NULL) {
+        memcpy(resp + consumed, peekBuf, (size_t)n);
+        resp[consumed + (size_t)n] = '\0';
+        char *endPtr = strstr(resp, "\r\n\r\n");
+        if (endPtr) {
+            size_t headerTotal = (size_t)(endPtr - resp) + 4;
+            size_t toDrain = headerTotal - consumed;
+            if (lc_recv_all(fd, (uint8_t *)(resp + consumed), toDrain) < 0) return false;
+            resp[headerTotal] = '\0';
             foundEnd = true;
             break;
         }
+        if (lc_recv_all(fd, (uint8_t *)(resp + consumed), (size_t)n) < 0) return false;
+        consumed += (size_t)n;
     }
     if (!foundEnd) return false;
-    // Expect "HTTP/1.x 200"
-    return (strstr(resp, " 200 ") != NULL || strstr(resp, " 200\r") != NULL);
+
+    // Strictly validate ONLY the HTTP status line (e.g. "HTTP/1.1 200 Connection Established\r\n")
+    char *lineEnd = strstr(resp, "\r\n");
+    if (!lineEnd) return false;
+    *lineEnd = '\0';
+    if (strncmp(resp, "HTTP/", 5) != 0) return false;
+    char *sp = strchr(resp, ' ');
+    if (!sp) return false;
+    while (*sp == ' ') sp++;
+    return (strncmp(sp, "200", 3) == 0 && (sp[3] == ' ' || sp[3] == '\0'));
 }
 
 static __thread bool gInProxyConnect = false;
+
+static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags,
+                           const struct sockaddr *dest_addr, socklen_t addrlen) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!gInProxyConnect && lc_should_block_udp(cfg, dest_addr)) {
+        int sockType = 0;
+        socklen_t optLen = sizeof(sockType);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &optLen) == 0 && sockType == SOCK_DGRAM) {
+            errno = EHOSTUNREACH;
+            return -1;
+        }
+    }
+    return orig_sendto(fd, buf, len, flags, dest_addr, addrlen);
+}
+
+static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!gInProxyConnect && msg && msg->msg_name &&
+        lc_should_block_udp(cfg, (const struct sockaddr *)msg->msg_name)) {
+        int sockType = 0;
+        socklen_t optLen = sizeof(sockType);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &optLen) == 0 && sockType == SOCK_DGRAM) {
+            errno = EHOSTUNREACH;
+            return -1;
+        }
+    }
+    return orig_sendmsg(fd, msg, flags);
+}
 
 static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
@@ -387,10 +602,22 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
         return orig_connect(fd, addr, addrlen);
     }
 
-    // Only tunnel TCP stream sockets
     int sockType = 0;
     socklen_t optLen = sizeof(sockType);
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &optLen) != 0 || sockType != SOCK_STREAM) {
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &optLen) != 0) {
+        return orig_connect(fd, addr, addrlen);
+    }
+
+    // Block non-loopback UDP (QUIC / HTTP3 / STUN / raw DNS) when proxy or kill-switch is active
+    if (sockType == SOCK_DGRAM) {
+        if (cfg.hasActiveProxyEndpoint || cfg.blockWithoutProxy) {
+            errno = EHOSTUNREACH;
+            return -1;
+        }
+        return orig_connect(fd, addr, addrlen);
+    }
+
+    if (sockType != SOCK_STREAM) {
         return orig_connect(fd, addr, addrlen);
     }
 
@@ -404,64 +631,31 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
 
     gInProxyConnect = true;
 
-    struct addrinfo hints = {0};
-    hints.ai_family = addr->sa_family;
-    hints.ai_socktype = SOCK_STREAM;
-    char portStr[16];
-    snprintf(portStr, sizeof(portStr), "%ld", (long)cfg.proxyPort);
-
-    struct addrinfo *res = NULL;
-    int gaiErr = getaddrinfo(cfg.proxyHost.UTF8String, portStr, &hints, &res);
-    if (gaiErr != 0 || !res) {
-        // Fallback to any family if socket matches
-        hints.ai_family = AF_UNSPEC;
-        gaiErr = getaddrinfo(cfg.proxyHost.UTF8String, portStr, &hints, &res);
-    }
-
-    if (gaiErr != 0 || !res) {
+    struct sockaddr_storage proxyAddrStorage;
+    socklen_t proxySockLen = 0;
+    if (!lc_resolve_proxy_address(cfg, addr->sa_family, fd, &proxyAddrStorage, &proxySockLen)) {
         gInProxyConnect = false;
         errno = EHOSTUNREACH;
         return -1;
     }
 
-    // Pick first address matching socket's address family (or IPv4-mapped IPv6 if AF_INET6 socket + IPv4 proxy)
-    struct sockaddr_storage proxyAddrStorage;
-    memset(&proxyAddrStorage, 0, sizeof(proxyAddrStorage));
-    const struct sockaddr *proxySockAddr = NULL;
-    socklen_t proxySockLen = 0;
-
-    for (struct addrinfo *p = res; p; p = p->ai_next) {
-        if (p->ai_family == addr->sa_family) {
-            memcpy(&proxyAddrStorage, p->ai_addr, p->ai_addrlen);
-            proxySockAddr = (const struct sockaddr *)&proxyAddrStorage;
-            proxySockLen = p->ai_addrlen;
-            break;
-        }
+    // Avoid double-proxying if caller (e.g. CFNetwork) is connecting directly to the configured proxy endpoint
+    bool isDirectToProxy = false;
+    if (addr->sa_family == AF_INET && proxyAddrStorage.ss_family == AF_INET) {
+        const struct sockaddr_in *t4 = (const struct sockaddr_in *)addr;
+        const struct sockaddr_in *p4 = (const struct sockaddr_in *)&proxyAddrStorage;
+        isDirectToProxy = (t4->sin_port == p4->sin_port &&
+                           t4->sin_addr.s_addr == p4->sin_addr.s_addr);
+    } else if (addr->sa_family == AF_INET6 && proxyAddrStorage.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *t6 = (const struct sockaddr_in6 *)addr;
+        const struct sockaddr_in6 *p6 = (const struct sockaddr_in6 *)&proxyAddrStorage;
+        isDirectToProxy = (t6->sin6_port == p6->sin6_port &&
+                           memcmp(&t6->sin6_addr, &p6->sin6_addr, sizeof(struct in6_addr)) == 0);
     }
-    if (!proxySockAddr && addr->sa_family == AF_INET6) {
-        for (struct addrinfo *p = res; p; p = p->ai_next) {
-            if (p->ai_family == AF_INET) {
-                int v6only = 0;
-                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-                const struct sockaddr_in *sin4 = (const struct sockaddr_in *)p->ai_addr;
-                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&proxyAddrStorage;
-                sin6->sin6_family = AF_INET6;
-                sin6->sin6_port = sin4->sin_port;
-                sin6->sin6_addr.s6_addr[10] = 0xFF;
-                sin6->sin6_addr.s6_addr[11] = 0xFF;
-                memcpy(&sin6->sin6_addr.s6_addr[12], &sin4->sin_addr, 4);
-                proxySockAddr = (const struct sockaddr *)sin6;
-                proxySockLen = sizeof(struct sockaddr_in6);
-                break;
-            }
-        }
-    }
-    freeaddrinfo(res);
-
-    if (!proxySockAddr) {
+    if (isDirectToProxy) {
+        int directRet = orig_connect(fd, addr, addrlen);
         gInProxyConnect = false;
-        errno = EAFNOSUPPORT;
-        return -1;
+        return directRet;
     }
 
     // Save non-blocking state and timeouts
@@ -477,11 +671,11 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
     tvLen = sizeof(struct timeval);
     bool hadSndTo = (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &origSndTo, &tvLen) == 0);
 
-    struct timeval handshakeTo = { .tv_sec = 8, .tv_usec = 0 };
+    struct timeval handshakeTo = { .tv_sec = 5, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &handshakeTo, sizeof(handshakeTo));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &handshakeTo, sizeof(handshakeTo));
 
-    int cRet = orig_connect(fd, proxySockAddr, proxySockLen);
+    int cRet = orig_connect(fd, (const struct sockaddr *)&proxyAddrStorage, proxySockLen);
 
     bool ok = false;
     if (cRet == 0) {
@@ -509,11 +703,39 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
 
 #pragma mark - Initialization
 
+static void lc_swizzle_method_once(Class targetCls, SEL origSel, SEL hookSel, NSMutableSet<NSValue *> *seenMethods) {
+    Method mOrig = class_getInstanceMethod(targetCls, origSel);
+    if (!mOrig) return;
+    NSValue *mKey = [NSValue valueWithPointer:mOrig];
+    if ([seenMethods containsObject:mKey]) return;
+    [seenMethods addObject:mKey];
+
+    Method mHook = class_getInstanceMethod(NSURLSessionConfiguration.class, hookSel);
+    if (!mHook) return;
+    if (targetCls != NSURLSessionConfiguration.class && !class_getInstanceMethod(targetCls, hookSel)) {
+        class_addMethod(targetCls, hookSel, method_getImplementation(mHook), method_getTypeEncoding(mHook));
+    }
+    swizzle(targetCls, origSel, hookSel);
+}
+
+static void lc_swizzle_session_config_class(Class targetCls, NSMutableSet<NSValue *> *seenMethods) {
+    if (!targetCls) return;
+    lc_swizzle_method_once(targetCls, @selector(connectionProxyDictionary), @selector(lcpriv_connectionProxyDictionary), seenMethods);
+    lc_swizzle_method_once(targetCls, @selector(setConnectionProxyDictionary:), @selector(lcpriv_setConnectionProxyDictionary:), seenMethods);
+    if (@available(iOS 17.0, *)) {
+        SEL setProxyCfgsSel = NSSelectorFromString(@"setProxyConfigurations:");
+        lc_swizzle_method_once(targetCls, setProxyCfgsSel, @selector(lcpriv_setProxyConfigurations:), seenMethods);
+    }
+}
+
 void LCNetworkProxyHooksInit(void) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (!cfg.enabled || !cfg.proxyEnabled) return;
+    if (!cfg.enabled) return;
 
-    if (cfg.hasActiveProxyEndpoint || lc_should_sinkhole_killswitch(cfg)) {
+    BOOL needsProxy = cfg.proxyEnabled && (cfg.hasActiveProxyEndpoint || lc_should_sinkhole_killswitch(cfg));
+    BOOL needsSessionHooks = needsProxy || cfg.spoofLocaleAndTimezone;
+
+    if (needsSessionHooks) {
         swizzleClassMethod(NSURLSessionConfiguration.class,
                            @selector(defaultSessionConfiguration),
                            @selector(lcpriv_defaultSessionConfiguration));
@@ -523,26 +745,19 @@ void LCNetworkProxyHooksInit(void) {
         swizzleClassMethod(NSURLSessionConfiguration.class,
                            @selector(backgroundSessionConfigurationWithIdentifier:),
                            @selector(lcpriv_backgroundSessionConfigurationWithIdentifier:));
+    }
 
+    if (needsProxy) {
         // NSURLSessionConfiguration is a class cluster (__NSCFURLSessionConfiguration)
-        Class concreteCfgCls = [NSURLSessionConfiguration.defaultSessionConfiguration class];
-        Class targetCls = concreteCfgCls ?: NSURLSessionConfiguration.class;
-        if (class_getInstanceMethod(targetCls, @selector(connectionProxyDictionary))) {
-            Method mHookGet = class_getInstanceMethod(NSURLSessionConfiguration.class, @selector(lcpriv_connectionProxyDictionary));
-            if (targetCls != NSURLSessionConfiguration.class && mHookGet) {
-                class_addMethod(targetCls, @selector(lcpriv_connectionProxyDictionary), method_getImplementation(mHookGet), method_getTypeEncoding(mHookGet));
-            }
-            swizzle(targetCls, @selector(connectionProxyDictionary), @selector(lcpriv_connectionProxyDictionary));
-        }
-        if (class_getInstanceMethod(targetCls, @selector(setConnectionProxyDictionary:))) {
-            Method mHookSet = class_getInstanceMethod(NSURLSessionConfiguration.class, @selector(lcpriv_setConnectionProxyDictionary:));
-            if (targetCls != NSURLSessionConfiguration.class && mHookSet) {
-                class_addMethod(targetCls, @selector(lcpriv_setConnectionProxyDictionary:), method_getImplementation(mHookSet), method_getTypeEncoding(mHookSet));
-            }
-            swizzle(targetCls, @selector(setConnectionProxyDictionary:), @selector(lcpriv_setConnectionProxyDictionary:));
+        NSMutableSet<NSValue *> *seenMethods = [NSMutableSet set];
+        Class defaultCls = [NSURLSessionConfiguration.defaultSessionConfiguration class];
+        Class ephemeralCls = [NSURLSessionConfiguration.ephemeralSessionConfiguration class];
+        lc_swizzle_session_config_class(defaultCls ?: NSURLSessionConfiguration.class, seenMethods);
+        if (ephemeralCls && ephemeralCls != defaultCls) {
+            lc_swizzle_session_config_class(ephemeralCls, seenMethods);
         }
 
-        // iOS 17+ Network.framework (nw_connection_create) proxy injection with remote DNS
+        // iOS 17+ Network.framework (nw_connection_create) proxy injection with remote DNS + fail-closed
         if (@available(iOS 17.0, *)) {
             void *nwHandle = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY);
             if (nwHandle) {
@@ -558,7 +773,9 @@ void LCNetworkProxyHooksInit(void) {
         }
     }
 
-    if (cfg.hasActiveProxyEndpoint || cfg.blockWithoutProxy) {
+    if (cfg.proxyEnabled && (cfg.hasActiveProxyEndpoint || cfg.blockWithoutProxy)) {
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, connect, hook_connect, nil);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, sendto, hook_sendto, nil);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, sendmsg, hook_sendmsg, nil);
     }
 }

@@ -11,11 +11,13 @@
 #import "Tweaks.h"
 #include <mach-o/dyld.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 
 typedef struct {
     const char *presetId;
     const char *displayName;
     const char *hwModel;
+    const char *socId;
     const char *gpuName;
     int cpuCount;
     int memoryGB;
@@ -25,29 +27,33 @@ typedef struct {
 } LCDevicePresetC;
 
 static const LCDevicePresetC kLCDevicePresets[] = {
-    {"iPhone17,1", "iPhone 16 Pro",     "D93AP", "Apple A18 Pro GPU", 6, 8, 402, 874, 3},
-    {"iPhone17,2", "iPhone 16 Pro Max", "D94AP", "Apple A18 Pro GPU", 6, 8, 440, 956, 3},
-    {"iPhone17,3", "iPhone 16",         "D47AP", "Apple A18 GPU",     6, 8, 393, 852, 3},
-    {"iPhone17,4", "iPhone 16 Plus",    "D48AP", "Apple A18 GPU",     6, 8, 430, 932, 3},
-    {"iPhone16,1", "iPhone 15 Pro",     "D83AP", "Apple A17 Pro GPU", 6, 8, 393, 852, 3},
-    {"iPhone16,2", "iPhone 15 Pro Max", "D84AP", "Apple A17 Pro GPU", 6, 8, 430, 932, 3},
-    {"iPhone15,4", "iPhone 15",         "D37AP", "Apple A16 GPU",     6, 6, 393, 852, 3},
-    {"iPhone15,2", "iPhone 14 Pro",     "D73AP", "Apple A16 GPU",     6, 6, 393, 852, 3},
-    {"iPhone14,7", "iPhone 14",         "D27AP", "Apple A15 GPU",     6, 6, 390, 844, 3},
+    {"iPhone17,1", "iPhone 16 Pro",     "D93AP", "T8140", "Apple A18 Pro GPU", 6, 8, 402, 874, 3},
+    {"iPhone17,2", "iPhone 16 Pro Max", "D94AP", "T8140", "Apple A18 Pro GPU", 6, 8, 440, 956, 3},
+    {"iPhone17,3", "iPhone 16",         "D47AP", "T8140", "Apple A18 GPU",     6, 8, 393, 852, 3},
+    {"iPhone17,4", "iPhone 16 Plus",    "D48AP", "T8140", "Apple A18 GPU",     6, 8, 430, 932, 3},
+    {"iPhone16,1", "iPhone 15 Pro",     "D83AP", "T8130", "Apple A17 Pro GPU", 6, 8, 393, 852, 3},
+    {"iPhone16,2", "iPhone 15 Pro Max", "D84AP", "T8130", "Apple A17 Pro GPU", 6, 8, 430, 932, 3},
+    {"iPhone15,4", "iPhone 15",         "D37AP", "T8120", "Apple A16 GPU",     6, 6, 393, 852, 3},
+    {"iPhone15,2", "iPhone 14 Pro",     "D73AP", "T8120", "Apple A16 GPU",     6, 6, 393, 852, 3},
+    {"iPhone14,7", "iPhone 14",         "D27AP", "T8110", "Apple A15 GPU",     6, 6, 390, 844, 3},
 };
 
 typedef struct {
     const char *version;
     const char *build;
     const char *darwin;
+    const char *xnuTag;
+    const char *kernelDate;
 } LCIOSVersionPresetC;
 
 static const LCIOSVersionPresetC kLCIOSVersions[] = {
-    {"18.3.1", "22D72",   "24.3.0"},
-    {"18.3",   "22D63",   "24.3.0"},
-    {"18.2.1", "22C161",  "24.2.0"},
-    {"18.1.1", "22B91",   "24.1.0"},
-    {"18.0.1", "22A3370", "24.0.0"},
+    {"27.0.1", "24A446",  "26.0.0", "xnu-12377.41.6~2",  "Tue Sep 22 21:10:15 PDT 2026"},
+    {"26.3",   "23D50",   "25.3.0", "xnu-11920.81.2~4",  "Wed Jan 21 19:42:08 PST 2026"},
+    {"18.3.1", "22D72",   "24.3.0", "xnu-11215.81.4~3",  "Thu Jan  2 20:24:23 PST 2025"},
+    {"18.3",   "22D63",   "24.3.0", "xnu-11215.81.4~3",  "Thu Jan  2 20:24:23 PST 2025"},
+    {"18.2.1", "22C161",  "24.2.0", "xnu-11215.61.5~2",  "Fri Dec  6 19:02:41 PST 2024"},
+    {"18.1.1", "22B91",   "24.1.0", "xnu-11215.41.3~2",  "Mon Oct  7 23:10:11 PDT 2024"},
+    {"18.0.1", "22A3370", "24.0.0", "xnu-11215.1.12~1",  "Tue Sep 24 23:39:07 PDT 2024"},
 };
 
 static uint64_t lc_fnv1a_64(const char *str) {
@@ -93,14 +99,14 @@ static NSString *lc_str_default(NSDictionary *dict, NSString *key, NSString *def
     return defaultVal;
 }
 
-static LCPrivacyRuntimeConfig *gPrivacyConfig = nil;
-
 @implementation LCPrivacyRuntimeConfig
 
 + (instancetype)shared {
-    if (!gPrivacyConfig) {
+    static LCPrivacyRuntimeConfig *gPrivacyConfig = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         gPrivacyConfig = [[LCPrivacyRuntimeConfig alloc] init];
-    }
+    });
     return gPrivacyConfig;
 }
 
@@ -143,6 +149,19 @@ static const LCDevicePresetC *lc_find_preset(NSString *presetId, uint64_t seed) 
     return &kLCDevicePresets[seed % count];
 }
 
+static const LCIOSVersionPresetC *lc_find_ios_preset(NSString *verStr) {
+    size_t count = sizeof(kLCIOSVersions) / sizeof(kLCIOSVersions[0]);
+    if (verStr.length > 0) {
+        const char *cstr = verStr.UTF8String;
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(kLCIOSVersions[i].version, cstr) == 0) {
+                return &kLCIOSVersions[i];
+            }
+        }
+    }
+    return &kLCIOSVersions[2]; // 18.3.1 fallback
+}
+
 void LCPrivacyConfigInit(NSString *containerFolderName, NSDictionary *containerInfo) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     cfg.containerFolderName = containerFolderName ?: @"default";
@@ -159,12 +178,10 @@ void LCPrivacyConfigInit(NSString *containerFolderName, NSDictionary *containerI
     NSString *savedPresetId = [pdict[@"devicePresetId"] isKindOfClass:NSString.class] ? pdict[@"devicePresetId"] : nil;
     const LCDevicePresetC *preset = lc_find_preset(savedPresetId, seed);
 
-    size_t iosCount = sizeof(kLCIOSVersions) / sizeof(kLCIOSVersions[0]);
-    const LCIOSVersionPresetC *iosPreset = &kLCIOSVersions[(seed >> 8) % iosCount];
-
     cfg.devicePresetId = lc_str_default(pdict, @"devicePresetId", @(preset->presetId));
     cfg.deviceDisplayName = lc_str_default(pdict, @"deviceDisplayName", @(preset->displayName));
     cfg.hwModel = lc_str_default(pdict, @"hwModel", @(preset->hwModel));
+    cfg.socId = lc_str_default(pdict, @"socId", @(preset->socId));
     cfg.gpuName = lc_str_default(pdict, @"gpuName", @(preset->gpuName));
     cfg.cpuCount = [pdict[@"cpuCount"] isKindOfClass:NSNumber.class] ? [pdict[@"cpuCount"] integerValue] : preset->cpuCount;
     cfg.memoryBytes = [pdict[@"memoryBytes"] isKindOfClass:NSNumber.class]
@@ -178,9 +195,16 @@ void LCPrivacyConfigInit(NSString *containerFolderName, NSDictionary *containerI
     if ([cfg.systemVersion isEqualToString:@"auto"]) {
         cfg.buildVersion = @"";
         cfg.darwinRelease = @"";
+        cfg.xnuVersionString = @"";
     } else {
+        const LCIOSVersionPresetC *iosPreset = lc_find_ios_preset(cfg.systemVersion);
         cfg.buildVersion = lc_str_default(pdict, @"buildVersion", @(iosPreset->build));
         cfg.darwinRelease = lc_str_default(pdict, @"darwinRelease", @(iosPreset->darwin));
+        cfg.xnuVersionString = [NSString stringWithFormat:@"Darwin Kernel Version %@: %s; root:%s/RELEASE_ARM64_%@",
+                                cfg.darwinRelease,
+                                iosPreset->kernelDate,
+                                iosPreset->xnuTag,
+                                cfg.socId ?: @"T8130"];
     }
     cfg.spoofMetalGPU = lc_bool_default(pdict, @"spoofMetalGPU", YES);
     cfg.spoofMobileGestalt = lc_bool_default(pdict, @"spoofMobileGestalt", YES);
@@ -203,9 +227,9 @@ void LCPrivacyConfigInit(NSString *containerFolderName, NSDictionary *containerI
     cfg.localeIdentifier = lc_str_default(pdict, @"localeIdentifier", @"en_US");
     cfg.languageCode = lc_str_default(pdict, @"languageCode", @"en-US");
 
-    // Privacy Firewall: clipboard OFF by default; GPS & TCC ON by default
+    // Privacy Firewall: clipboard & GPS OFF by default (direct IP parity); TCC ON by default
     cfg.isolatePasteboard = lc_bool_default(pdict, @"isolatePasteboard", NO);
-    cfg.spoofLocation = lc_bool_default(pdict, @"spoofLocation", YES);
+    cfg.spoofLocation = lc_bool_default(pdict, @"spoofLocation", NO);
     cfg.fakeLatitude = [pdict[@"fakeLatitude"] isKindOfClass:NSNumber.class] ? [pdict[@"fakeLatitude"] doubleValue] : 40.7128;
     cfg.fakeLongitude = [pdict[@"fakeLongitude"] isKindOfClass:NSNumber.class] ? [pdict[@"fakeLongitude"] doubleValue] : -74.0060;
     cfg.firewallTCC = lc_bool_default(pdict, @"firewallTCC", YES);
@@ -239,11 +263,26 @@ void LCPrivacyConfigInit(NSString *containerFolderName, NSDictionary *containerI
 
 static os_unfair_lock gLateHooksLock = OS_UNFAIR_LOCK_INIT;
 static BOOL gDyldLateCallbackRegistered = NO;
+static dispatch_queue_t gLateHooksQueue = nil;
+static atomic_bool gLateHookDispatchPending = false;
+
+static void lc_apply_late_hooks_trampoline(void *ctx) {
+    (void)ctx;
+    atomic_store_explicit(&gLateHookDispatchPending, false, memory_order_release);
+    LCPrivacyApplyAllLateClassHooks();
+}
 
 static void lc_privacy_dyld_add_image_cb(const struct mach_header *mh, intptr_t vmaddr_slide) {
     (void)mh;
     (void)vmaddr_slide;
-    LCPrivacyApplyAllLateClassHooks();
+    // Never acquire ObjC runtime locks or call ObjC methods inside dyld's add-image callback,
+    // which holds dyld's internal lock and can deadlock against ObjC class realization.
+    if (!gLateHooksQueue) return;
+    bool expected = false;
+    if (atomic_compare_exchange_strong_explicit(&gLateHookDispatchPending, &expected, true,
+                                                memory_order_acq_rel, memory_order_relaxed)) {
+        dispatch_async_f(gLateHooksQueue, NULL, lc_apply_late_hooks_trampoline);
+    }
 }
 
 void LCPrivacyApplyAllLateClassHooks(void) {
@@ -257,6 +296,7 @@ void LCPrivacyApplyAllLateClassHooks(void) {
     LCWebViewPrivacyApplyLateClassHooks();
     if (!gDyldLateCallbackRegistered) {
         gDyldLateCallbackRegistered = YES;
+        gLateHooksQueue = dispatch_queue_create("com.lc.privacy.latehooks", DISPATCH_QUEUE_SERIAL);
         shouldRegisterDyldCb = YES;
     }
     os_unfair_lock_unlock(&gLateHooksLock);

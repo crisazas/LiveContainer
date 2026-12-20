@@ -2,9 +2,10 @@
 //  LCPrivacyFirewallHooks.m
 //  LiveContainerShared
 //
-//  Privacy firewall hooks: isolated per-container UIPasteboard, synthetic GPS
-//  (CLLocationManager), and empty-data TCC firewall (Contacts, Photos,
-//  Calendar, Camera/Mic status, Wi-Fi SSID/BSSID, Carrier, Motion sensors).
+//  Privacy firewall hooks: isolated per-container UIPasteboard, realistic synthetic GPS
+//  (CLLocationManager), and empty-data TCC firewall (Contacts, Photos/PHAsset,
+//  Calendar/Reminders, Camera/Mic devices, Wi-Fi SSID/BSSID, Carrier).
+//  CoreMotion is intentionally left untouched so the device behaves like a real iPhone.
 //
 
 @import Foundation;
@@ -12,6 +13,7 @@
 @import ObjectiveC;
 #include <objc/message.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 #import "../../litehook/src/litehook.h"
 #import "../utils.h"
 #import "Tweaks.h"
@@ -38,7 +40,12 @@ static UIPasteboard *gIsolatedPasteboard = nil;
 
 @end
 
-#pragma mark - Synthetic GPS (CLLocationManager, zero hard link)
+#pragma mark - Realistic Synthetic GPS (CLLocationManager, zero hard link)
+
+typedef struct {
+    double latitude;
+    double longitude;
+} LCCoordinate2D;
 
 static BOOL gCoreLocationHooked = NO;
 
@@ -46,13 +53,32 @@ static id lc_build_synthetic_location(void) {
     Class clLocClass = objc_getClass("CLLocation");
     if (!clLocClass) return nil;
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    // Natural tiny micro-jitter (~5 meters) so coordinates aren't unnaturally frozen
-    double jLat = ((double)(arc4random_uniform(1000)) - 500.0) * 0.0000001;
-    double jLon = ((double)(arc4random_uniform(1000)) - 500.0) * 0.0000001;
-    double lat = cfg.fakeLatitude + jLat;
-    double lon = cfg.fakeLongitude + jLon;
+
+    // Natural GPS micro-jitter (~3-6 meters) and realistic accuracy/altitude (never 0.0 accuracy)
+    double jLat = ((double)(arc4random_uniform(1000)) - 500.0) * 0.00000008;
+    double jLon = ((double)(arc4random_uniform(1000)) - 500.0) * 0.00000008;
+    LCCoordinate2D coord = {
+        .latitude = cfg.fakeLatitude + jLat,
+        .longitude = cfg.fakeLongitude + jLon
+    };
+
+    double baseAlt = 14.0 + (double)(cfg.fingerprintSeed % 34ULL);
+    double alt = baseAlt + (((double)arc4random_uniform(300) - 150.0) * 0.01);
+    double hAcc = 6.5 + ((double)arc4random_uniform(900) * 0.01);  // 6.5m .. 15.5m
+    double vAcc = 4.0 + ((double)arc4random_uniform(600) * 0.01);  // 4.0m .. 10.0m
+    NSDate *now = [NSDate date];
+
+    SEL fullInitSel = NSSelectorFromString(@"initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:speed:timestamp:");
+    if ([clLocClass instancesRespondToSelector:fullInitSel]) {
+        void *rawAlloc = ((void *(*)(id, SEL))objc_msgSend)(clLocClass, @selector(alloc));
+        void *rawLoc = ((void *(*)(void *, SEL, LCCoordinate2D, double, double, double, double, double, id))objc_msgSend)(
+            rawAlloc, fullInitSel, coord, alt, hAcc, vAcc, -1.0, 0.0, now);
+        if (rawLoc) return CFBridgingRelease(rawLoc);
+    }
+
     void *rawAlloc = ((void *(*)(id, SEL))objc_msgSend)(clLocClass, @selector(alloc));
-    void *rawLoc = ((void *(*)(void *, SEL, double, double))objc_msgSend)(rawAlloc, NSSelectorFromString(@"initWithLatitude:longitude:"), lat, lon);
+    void *rawLoc = ((void *(*)(void *, SEL, double, double))objc_msgSend)(
+        rawAlloc, NSSelectorFromString(@"initWithLatitude:longitude:"), coord.latitude, coord.longitude);
     return CFBridgingRelease(rawLoc);
 }
 
@@ -75,8 +101,12 @@ static void lc_deliver_synthetic_location(id manager) {
 
 static int hook_CL_authorizationStatus(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    // kCLAuthorizationStatusAuthorizedWhenInUse = 4
-    return 4;
+    return 4; // kCLAuthorizationStatusAuthorizedWhenInUse
+}
+
+static NSInteger hook_CL_accuracyAuthorization(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return 0; // CLAccuracyAuthorizationFullAccuracy
 }
 
 static BOOL hook_CL_locationServicesEnabled(id self, SEL _cmd) {
@@ -116,19 +146,19 @@ static void hook_CL_requestAuthorization(id self, SEL _cmd) {
     });
 }
 
-#pragma mark - TCC Firewall (Contacts, Photos, Calendar, AV, Wi-Fi, Carrier, Motion)
+#pragma mark - TCC Firewall (Contacts, Photos, Calendar, AV, Wi-Fi, Carrier)
 
 static BOOL gContactsHooked = NO;
 static BOOL gPhotosHooked = NO;
 static BOOL gEventKitHooked = NO;
 static BOOL gAVCaptureHooked = NO;
 static BOOL gTelephonyHooked = NO;
-static BOOL gMotionHooked = NO;
+static BOOL gHotspotHooked = NO;
 
 // Contacts (CNContactStore)
 static NSInteger hook_CN_authStatus(id self, SEL _cmd, NSInteger entityType) {
     (void)self; (void)_cmd; (void)entityType;
-    return [LCPrivacyRuntimeConfig shared].tccFakeAuthorized ? 3 : 2; // Authorized(3) / Denied(2)
+    return [LCPrivacyRuntimeConfig shared].tccFakeAuthorized ? 3 : 2;
 }
 
 static void hook_CN_requestAccess(id self, SEL _cmd, NSInteger entityType, void (^handler)(BOOL, NSError *)) {
@@ -147,29 +177,66 @@ static NSArray *hook_CN_unifiedContacts(id self, SEL _cmd, id predicate, id keys
     return @[];
 }
 
+static id hook_CN_unifiedContact(id self, SEL _cmd, id identifier, id keys, NSError **error) {
+    (void)self; (void)_cmd; (void)identifier; (void)keys;
+    if (error) *error = nil;
+    return nil;
+}
+
+static id hook_CN_meContact(id self, SEL _cmd, id keys, NSError **error) {
+    (void)self; (void)_cmd; (void)keys;
+    if (error) *error = nil;
+    return nil;
+}
+
 static NSArray *hook_CN_matchingWithError(id self, SEL _cmd, id predicate, NSError **error) {
     (void)self; (void)_cmd; (void)predicate;
     if (error) *error = nil;
     return @[];
 }
 
-static NSArray *hook_EK_eventsMatching(id self, SEL _cmd, id predicate) {
-    (void)self; (void)_cmd; (void)predicate;
-    return @[];
-}
-
-static NSArray *hook_EK_calendarsForType(id self, SEL _cmd, NSUInteger entityType) {
-    (void)self; (void)_cmd; (void)entityType;
-    return @[];
+static id hook_CN_enumerator(id self, SEL _cmd, id fetchRequest, NSError **error) {
+    (void)self; (void)_cmd; (void)fetchRequest;
+    if (error) *error = nil;
+    return nil;
 }
 
 static BOOL hook_CN_enumerateContacts(id self, SEL _cmd, id fetchRequest, NSError **error, void (^block)(id, BOOL *)) {
     (void)self; (void)_cmd; (void)fetchRequest; (void)block;
     if (error) *error = nil;
-    return YES; // Succeeds cleanly with zero contacts exposed
+    return YES;
 }
 
-// Photos (PHPhotoLibrary)
+// Photos (PHPhotoLibrary + PHAsset / PHAssetCollection / PHCollection)
+static id (*orig_PHAsset_fetchByIds)(id, SEL, id, id) = NULL;
+static id (*orig_PHAssetCollection_fetchByIds)(id, SEL, id, id) = NULL;
+static id (*orig_PHCollectionList_fetchByIds)(id, SEL, id, id) = NULL;
+
+static id lc_empty_ph_asset_fetch_result(void) {
+    Class cls = objc_getClass("PHAsset");
+    if (cls && orig_PHAsset_fetchByIds) {
+        return orig_PHAsset_fetchByIds(cls, NSSelectorFromString(@"fetchAssetsWithLocalIdentifiers:options:"), @[], nil);
+    }
+    Class frCls = objc_getClass("PHFetchResult");
+    return frCls ? [[frCls alloc] init] : nil;
+}
+
+static id lc_empty_ph_collection_fetch_result(void) {
+    Class cls = objc_getClass("PHAssetCollection");
+    if (cls && orig_PHAssetCollection_fetchByIds) {
+        return orig_PHAssetCollection_fetchByIds(cls, NSSelectorFromString(@"fetchAssetCollectionsWithLocalIdentifiers:options:"), @[], nil);
+    }
+    return lc_empty_ph_asset_fetch_result();
+}
+
+static id lc_empty_ph_list_fetch_result(void) {
+    Class cls = objc_getClass("PHCollectionList");
+    if (cls && orig_PHCollectionList_fetchByIds) {
+        return orig_PHCollectionList_fetchByIds(cls, NSSelectorFromString(@"fetchCollectionListsWithLocalIdentifiers:options:"), @[], nil);
+    }
+    return lc_empty_ph_collection_fetch_result();
+}
+
 static NSInteger hook_PH_authStatus(id self, SEL _cmd) {
     (void)self; (void)_cmd;
     return [LCPrivacyRuntimeConfig shared].tccFakeAuthorized ? 3 : 2;
@@ -196,6 +263,51 @@ static void hook_PH_requestAuthLevel(id self, SEL _cmd, NSInteger level, void (^
     }
 }
 
+static id hook_PHAsset_empty1(id self, SEL _cmd, id a1) {
+    (void)self; (void)_cmd; (void)a1;
+    return lc_empty_ph_asset_fetch_result();
+}
+
+static id hook_PHAsset_empty2(id self, SEL _cmd, id a1, id a2) {
+    (void)self; (void)_cmd; (void)a1; (void)a2;
+    return lc_empty_ph_asset_fetch_result();
+}
+
+static id hook_PHAsset_emptyMedia(id self, SEL _cmd, NSInteger mediaType, id opts) {
+    (void)self; (void)_cmd; (void)mediaType; (void)opts;
+    return lc_empty_ph_asset_fetch_result();
+}
+
+static id hook_PHCollection_empty1(id self, SEL _cmd, id a1) {
+    (void)self; (void)_cmd; (void)a1;
+    return lc_empty_ph_collection_fetch_result();
+}
+
+static id hook_PHCollection_empty2(id self, SEL _cmd, id a1, id a2) {
+    (void)self; (void)_cmd; (void)a1; (void)a2;
+    return lc_empty_ph_collection_fetch_result();
+}
+
+static id hook_PHCollection_emptyType(id self, SEL _cmd, NSInteger type, NSInteger subtype, id opts) {
+    (void)self; (void)_cmd; (void)type; (void)subtype; (void)opts;
+    return lc_empty_ph_collection_fetch_result();
+}
+
+static id hook_PHCollection_emptyAssetType(id self, SEL _cmd, id asset, NSInteger type, id opts) {
+    (void)self; (void)_cmd; (void)asset; (void)type; (void)opts;
+    return lc_empty_ph_collection_fetch_result();
+}
+
+static id hook_PHList_emptyType(id self, SEL _cmd, NSInteger type, NSInteger subtype, id opts) {
+    (void)self; (void)_cmd; (void)type; (void)subtype; (void)opts;
+    return lc_empty_ph_list_fetch_result();
+}
+
+static id hook_PHList_empty2(id self, SEL _cmd, id a1, id a2) {
+    (void)self; (void)_cmd; (void)a1; (void)a2;
+    return lc_empty_ph_list_fetch_result();
+}
+
 // EventKit (EKEventStore)
 static NSInteger hook_EK_authStatus(id self, SEL _cmd, NSUInteger entityType) {
     (void)self; (void)_cmd; (void)entityType;
@@ -218,7 +330,29 @@ static void hook_EK_requestFullAccess(id self, SEL _cmd, void (^completion)(BOOL
     }
 }
 
-// AVCaptureDevice
+static NSArray *hook_EK_eventsMatching(id self, SEL _cmd, id predicate) {
+    (void)self; (void)_cmd; (void)predicate;
+    return @[];
+}
+
+static NSArray *hook_EK_calendarsForType(id self, SEL _cmd, NSUInteger entityType) {
+    (void)self; (void)_cmd; (void)entityType;
+    return @[];
+}
+
+static void hook_EK_enumerateEvents(id self, SEL _cmd, id predicate, void (^block)(id, BOOL *)) {
+    (void)self; (void)_cmd; (void)predicate; (void)block;
+}
+
+static id hook_EK_fetchReminders(id self, SEL _cmd, id predicate, void (^completion)(NSArray *)) {
+    (void)self; (void)_cmd; (void)predicate;
+    if (completion) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(@[]); });
+    }
+    return nil;
+}
+
+// AVCaptureDevice (block real camera/mic hardware exposure even if LiveContainer holds TCC permission)
 static NSInteger hook_AV_authStatus(id self, SEL _cmd, NSString *mediaType) {
     (void)self; (void)_cmd; (void)mediaType;
     return [LCPrivacyRuntimeConfig shared].tccFakeAuthorized ? 3 : 2;
@@ -232,6 +366,26 @@ static void hook_AV_requestAccess(id self, SEL _cmd, NSString *mediaType, void (
     }
 }
 
+static NSArray *hook_AV_emptyDevices(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return @[];
+}
+
+static NSArray *hook_AV_emptyDevicesForType(id self, SEL _cmd, id mediaType) {
+    (void)self; (void)_cmd; (void)mediaType;
+    return @[];
+}
+
+static id hook_AV_nilDeviceForType(id self, SEL _cmd, id mediaType) {
+    (void)self; (void)_cmd; (void)mediaType;
+    return nil;
+}
+
+static id hook_AV_nilDeviceForSpec(id self, SEL _cmd, id deviceType, id mediaType, NSInteger position) {
+    (void)self; (void)_cmd; (void)deviceType; (void)mediaType; (void)position;
+    return nil;
+}
+
 // CoreTelephony
 static NSDictionary *hook_CT_emptyProviders(id self, SEL _cmd) {
     (void)self; (void)_cmd;
@@ -243,13 +397,17 @@ static id hook_CT_nilCarrier(id self, SEL _cmd) {
     return nil;
 }
 
-// CoreMotion
-static BOOL hook_CM_returnNO(id self, SEL _cmd) {
+// NetworkExtension (iOS 14+ NEHotspotNetwork Wi-Fi SSID/BSSID)
+static void hook_NEHotspot_fetchCurrent(id self, SEL _cmd, void (^completionHandler)(id)) {
     (void)self; (void)_cmd;
-    return NO;
+    if (completionHandler) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completionHandler(nil);
+        });
+    }
 }
 
-// CaptiveNetwork (Wi-Fi SSID/BSSID)
+// CaptiveNetwork (legacy Wi-Fi SSID/BSSID)
 static CFDictionaryRef hook_CNCopyCurrentNetworkInfo(CFStringRef interfaceName) {
     (void)interfaceName;
     return NULL;
@@ -279,6 +437,7 @@ void LCPrivacyFirewallApplyLateClassHooks(void) {
             gCoreLocationHooked = YES;
             lc_replace_class_method(cls, @"authorizationStatus", (IMP)hook_CL_authorizationStatus);
             lc_replace_instance_method(cls, @"authorizationStatus", (IMP)hook_CL_authorizationStatus);
+            lc_replace_instance_method(cls, @"accuracyAuthorization", (IMP)hook_CL_accuracyAuthorization);
             lc_replace_class_method(cls, @"locationServicesEnabled", (IMP)hook_CL_locationServicesEnabled);
             lc_replace_instance_method(cls, @"location", (IMP)hook_CL_location);
             lc_replace_instance_method(cls, @"startUpdatingLocation", (IMP)hook_CL_startUpdatingLocation);
@@ -298,8 +457,11 @@ void LCPrivacyFirewallApplyLateClassHooks(void) {
             lc_replace_class_method(cls, @"authorizationStatusForEntityType:", (IMP)hook_CN_authStatus);
             lc_replace_instance_method(cls, @"requestAccessForEntityType:completionHandler:", (IMP)hook_CN_requestAccess);
             lc_replace_instance_method(cls, @"unifiedContactsMatchingPredicate:keysToFetch:error:", (IMP)hook_CN_unifiedContacts);
+            lc_replace_instance_method(cls, @"unifiedContactWithIdentifier:keysToFetch:error:", (IMP)hook_CN_unifiedContact);
+            lc_replace_instance_method(cls, @"unifiedMeContactWithKeysToFetch:error:", (IMP)hook_CN_meContact);
             lc_replace_instance_method(cls, @"groupsMatchingPredicate:error:", (IMP)hook_CN_matchingWithError);
             lc_replace_instance_method(cls, @"containersMatchingPredicate:error:", (IMP)hook_CN_matchingWithError);
+            lc_replace_instance_method(cls, @"enumeratorForContactFetchRequest:error:", (IMP)hook_CN_enumerator);
             lc_replace_instance_method(cls, @"enumerateContactsWithFetchRequest:error:usingBlock:", (IMP)hook_CN_enumerateContacts);
         }
     }
@@ -312,6 +474,42 @@ void LCPrivacyFirewallApplyLateClassHooks(void) {
             lc_replace_class_method(cls, @"authorizationStatusForAccessLevel:", (IMP)hook_PH_authStatusLevel);
             lc_replace_class_method(cls, @"requestAuthorization:", (IMP)hook_PH_requestAuth);
             lc_replace_class_method(cls, @"requestAuthorizationForAccessLevel:handler:", (IMP)hook_PH_requestAuthLevel);
+
+            Class assetCls = objc_getClass("PHAsset");
+            if (assetCls) {
+                Method mByIds = class_getClassMethod(assetCls, NSSelectorFromString(@"fetchAssetsWithLocalIdentifiers:options:"));
+                if (mByIds) {
+                    orig_PHAsset_fetchByIds = (id (*)(id, SEL, id, id))method_getImplementation(mByIds);
+                    method_setImplementation(mByIds, (IMP)hook_PHAsset_empty2);
+                }
+                lc_replace_class_method(assetCls, @"fetchAssetsWithOptions:", (IMP)hook_PHAsset_empty1);
+                lc_replace_class_method(assetCls, @"fetchAssetsWithMediaType:options:", (IMP)hook_PHAsset_emptyMedia);
+                lc_replace_class_method(assetCls, @"fetchAssetsInAssetCollection:options:", (IMP)hook_PHAsset_empty2);
+                lc_replace_class_method(assetCls, @"fetchAssetsWithBurstIdentifier:options:", (IMP)hook_PHAsset_empty2);
+            }
+            Class colCls = objc_getClass("PHAssetCollection");
+            if (colCls) {
+                Method mByIds = class_getClassMethod(colCls, NSSelectorFromString(@"fetchAssetCollectionsWithLocalIdentifiers:options:"));
+                if (mByIds) {
+                    orig_PHAssetCollection_fetchByIds = (id (*)(id, SEL, id, id))method_getImplementation(mByIds);
+                    method_setImplementation(mByIds, (IMP)hook_PHCollection_empty2);
+                }
+                lc_replace_class_method(colCls, @"fetchAssetCollectionsWithType:subtype:options:", (IMP)hook_PHCollection_emptyType);
+                lc_replace_class_method(colCls, @"fetchAssetCollectionsContainingAsset:withType:options:", (IMP)hook_PHCollection_emptyAssetType);
+            }
+            Class listCls = objc_getClass("PHCollectionList");
+            if (listCls) {
+                Method mByIds = class_getClassMethod(listCls, NSSelectorFromString(@"fetchCollectionListsWithLocalIdentifiers:options:"));
+                if (mByIds) {
+                    orig_PHCollectionList_fetchByIds = (id (*)(id, SEL, id, id))method_getImplementation(mByIds);
+                    method_setImplementation(mByIds, (IMP)hook_PHList_empty2);
+                }
+                lc_replace_class_method(listCls, @"fetchCollectionListsWithType:subtype:options:", (IMP)hook_PHList_emptyType);
+            }
+            Class baseColCls = objc_getClass("PHCollection");
+            if (baseColCls) {
+                lc_replace_class_method(baseColCls, @"fetchTopLevelUserCollectionsWithOptions:", (IMP)hook_PHCollection_empty1);
+            }
         }
     }
 
@@ -325,6 +523,8 @@ void LCPrivacyFirewallApplyLateClassHooks(void) {
             lc_replace_instance_method(cls, @"requestFullAccessToRemindersWithCompletion:", (IMP)hook_EK_requestFullAccess);
             lc_replace_instance_method(cls, @"eventsMatchingPredicate:", (IMP)hook_EK_eventsMatching);
             lc_replace_instance_method(cls, @"calendarsForEntityType:", (IMP)hook_EK_calendarsForType);
+            lc_replace_instance_method(cls, @"enumerateEventsMatchingPredicate:usingBlock:", (IMP)hook_EK_enumerateEvents);
+            lc_replace_instance_method(cls, @"fetchRemindersMatchingPredicate:completion:", (IMP)hook_EK_fetchReminders);
         }
     }
 
@@ -334,6 +534,14 @@ void LCPrivacyFirewallApplyLateClassHooks(void) {
             gAVCaptureHooked = YES;
             lc_replace_class_method(cls, @"authorizationStatusForMediaType:", (IMP)hook_AV_authStatus);
             lc_replace_class_method(cls, @"requestAccessForMediaType:completionHandler:", (IMP)hook_AV_requestAccess);
+            lc_replace_class_method(cls, @"devices", (IMP)hook_AV_emptyDevices);
+            lc_replace_class_method(cls, @"devicesWithMediaType:", (IMP)hook_AV_emptyDevicesForType);
+            lc_replace_class_method(cls, @"defaultDeviceWithMediaType:", (IMP)hook_AV_nilDeviceForType);
+            lc_replace_class_method(cls, @"defaultDeviceWithDeviceType:mediaType:position:", (IMP)hook_AV_nilDeviceForSpec);
+        }
+        Class discCls = objc_getClass("AVCaptureDeviceDiscoverySession");
+        if (discCls) {
+            lc_replace_instance_method(discCls, @"devices", (IMP)hook_AV_emptyDevices);
         }
     }
 
@@ -347,14 +555,11 @@ void LCPrivacyFirewallApplyLateClassHooks(void) {
         }
     }
 
-    if (!gMotionHooked) {
-        Class cls = objc_getClass("CMMotionManager");
+    if (!gHotspotHooked) {
+        Class cls = objc_getClass("NEHotspotNetwork");
         if (cls) {
-            gMotionHooked = YES;
-            lc_replace_instance_method(cls, @"isAccelerometerAvailable", (IMP)hook_CM_returnNO);
-            lc_replace_instance_method(cls, @"isGyroAvailable", (IMP)hook_CM_returnNO);
-            lc_replace_instance_method(cls, @"isMagnetometerAvailable", (IMP)hook_CM_returnNO);
-            lc_replace_instance_method(cls, @"isDeviceMotionAvailable", (IMP)hook_CM_returnNO);
+            gHotspotHooked = YES;
+            lc_replace_class_method(cls, @"fetchCurrentWithCompletionHandler:", (IMP)hook_NEHotspot_fetchCurrent);
         }
     }
 }

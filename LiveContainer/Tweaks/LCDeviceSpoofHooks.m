@@ -3,7 +3,7 @@
 //  LiveContainerShared
 //
 //  Coherent device/hardware spoofing (UIDevice, NSProcessInfo, uname, sysctl,
-//  MobileGestalt, Metal GPU), IDFA/ATT, and Locale/Timezone hooks.
+//  kern.boottime, MobileGestalt, Metal GPU), IDFA/ATT, and Locale/Timezone/CF hooks.
 //
 
 @import Foundation;
@@ -11,9 +11,11 @@
 @import ObjectiveC;
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/sysctl.h>
 #import "../../litehook/src/litehook.h"
@@ -38,8 +40,23 @@ static NSOperatingSystemVersion lc_parse_os_version(NSString *verStr) {
     return ver;
 }
 
+static int lc_compare_os_version(NSOperatingSystemVersion a, NSOperatingSystemVersion b) {
+    if (a.majorVersion != b.majorVersion) return a.majorVersion > b.majorVersion ? 1 : -1;
+    if (a.minorVersion != b.minorVersion) return a.minorVersion > b.minorVersion ? 1 : -1;
+    if (a.patchVersion != b.patchVersion) return a.patchVersion > b.patchVersion ? 1 : -1;
+    return 0;
+}
+
+static int64_t lc_boot_shift_seconds(LCPrivacyRuntimeConfig *cfg) {
+    return (int64_t)(300ULL + (cfg.fingerprintSeed % 86400ULL));
+}
+
+static int32_t lc_boot_shift_usecs(LCPrivacyRuntimeConfig *cfg) {
+    return (int32_t)((cfg.fingerprintSeed >> 16) % 1000000ULL);
+}
+
 static int lc_write_cstr_sysctl(const char *val, void *oldp, size_t *oldlenp) {
-    if (!oldlenp) return -1;
+    if (!oldlenp || !val) return -1;
     size_t needed = strlen(val) + 1;
     if (!oldp) {
         *oldlenp = needed;
@@ -70,7 +87,7 @@ static int lc_write_u64_sysctl(uint64_t val, void *oldp, size_t *oldlenp) {
         *oldlenp = sizeof(uint64_t);
         return 0;
     } else if (*oldlenp == sizeof(uint32_t)) {
-        *(uint32_t *)oldp = (uint32_t)val;
+        *(uint32_t *)oldp = (val > UINT32_MAX) ? UINT32_MAX : (uint32_t)val;
         return 0;
     }
     *oldlenp = sizeof(uint64_t);
@@ -94,6 +111,31 @@ static int lc_write_i32_sysctl(int32_t val, void *oldp, size_t *oldlenp) {
     return -1;
 }
 
+static void lc_shift_boottime(void *oldp, size_t *oldlenp, LCPrivacyRuntimeConfig *cfg) {
+    if (!oldp || !oldlenp || *oldlenp < sizeof(struct timeval)) return;
+    struct timeval *tv = (struct timeval *)oldp;
+    int64_t shiftSec = lc_boot_shift_seconds(cfg);
+    int32_t shiftUsec = lc_boot_shift_usecs(cfg);
+    if (tv->tv_sec > shiftSec) {
+        tv->tv_sec -= shiftSec;
+    }
+    int32_t newUsec = (int32_t)tv->tv_usec - shiftUsec;
+    if (newUsec < 0) {
+        tv->tv_sec -= 1;
+        newUsec += 1000000;
+    }
+    tv->tv_usec = newUsec;
+}
+
+static NSString *lc_effective_xnu_version(LCPrivacyRuntimeConfig *cfg) {
+    if (cfg.xnuVersionString.length > 0) {
+        return cfg.xnuVersionString;
+    }
+    return [NSString stringWithFormat:@"Darwin Kernel Version %@: Thu Jan  2 20:24:23 PST 2025; root:xnu-11215.81.4~3/RELEASE_ARM64_%@",
+            cfg.darwinRelease ?: @"24.3.0",
+            cfg.socId ?: @"T8130"];
+}
+
 #pragma mark - uname / sysctl / sysctlbyname hooks
 
 static int (*orig_uname)(struct utsname *) = uname;
@@ -110,8 +152,7 @@ static int hook_uname(struct utsname *buf) {
         }
         if (lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
             strlcpy(buf->release, cfg.darwinRelease.UTF8String, sizeof(buf->release));
-            NSString *verStr = [NSString stringWithFormat:@"Darwin Kernel Version %@: root:xnu-11215.81.4~3/RELEASE_ARM64_T8130", cfg.darwinRelease];
-            strlcpy(buf->version, verStr.UTF8String, sizeof(buf->version));
+            strlcpy(buf->version, lc_effective_xnu_version(cfg).UTF8String, sizeof(buf->version));
         }
         if (cfg.devicePresetId.length > 0) {
             strlcpy(buf->machine, cfg.devicePresetId.UTF8String, sizeof(buf->machine));
@@ -123,9 +164,11 @@ static int hook_uname(struct utsname *buf) {
 static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (name && !newp && cfg.enabled && cfg.spoofDeviceProfile && cfg.spoofSysctlAndUname) {
-        if (strcmp(name, "hw.machine") == 0) {
+        if (strcmp(name, "hw.machine") == 0 || strcmp(name, "hw.product") == 0) {
             return lc_write_cstr_sysctl(cfg.devicePresetId.UTF8String, oldp, oldlenp);
-        } else if (strcmp(name, "hw.model") == 0) {
+        } else if (strcmp(name, "hw.model") == 0 ||
+                   strcmp(name, "hw.target") == 0 ||
+                   strcmp(name, "hw.targettype") == 0) {
             return lc_write_cstr_sysctl(cfg.hwModel.UTF8String, oldp, oldlenp);
         } else if (strcmp(name, "kern.osversion") == 0 && lc_should_spoof_os_version(cfg) && cfg.buildVersion.length > 0) {
             return lc_write_cstr_sysctl(cfg.buildVersion.UTF8String, oldp, oldlenp);
@@ -136,8 +179,7 @@ static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void
         } else if (strcmp(name, "kern.hostname") == 0) {
             return lc_write_cstr_sysctl(cfg.deviceName.UTF8String, oldp, oldlenp);
         } else if (strcmp(name, "kern.version") == 0 && lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
-            NSString *verStr = [NSString stringWithFormat:@"Darwin Kernel Version %@: root:xnu-11215.81.4~3/RELEASE_ARM64_T8130", cfg.darwinRelease];
-            return lc_write_cstr_sysctl(verStr.UTF8String, oldp, oldlenp);
+            return lc_write_cstr_sysctl(lc_effective_xnu_version(cfg).UTF8String, oldp, oldlenp);
         } else if (strcmp(name, "hw.ncpu") == 0 ||
                    strcmp(name, "hw.activecpu") == 0 ||
                    strcmp(name, "hw.physicalcpu") == 0 ||
@@ -147,6 +189,17 @@ static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void
             return lc_write_i32_sysctl((int32_t)cfg.cpuCount, oldp, oldlenp);
         } else if (strcmp(name, "hw.memsize") == 0) {
             return lc_write_u64_sysctl(cfg.memoryBytes, oldp, oldlenp);
+        } else if (strcmp(name, "hw.memsize_usable") == 0) {
+            return lc_write_u64_sysctl((cfg.memoryBytes * 95ULL) / 100ULL, oldp, oldlenp);
+        } else if (strcmp(name, "hw.physmem") == 0) {
+            int32_t pm = (cfg.memoryBytes > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)cfg.memoryBytes;
+            return lc_write_i32_sysctl(pm, oldp, oldlenp);
+        } else if (strcmp(name, "kern.boottime") == 0) {
+            int ret = orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+            if (ret == 0 && oldp) {
+                lc_shift_boottime(oldp, oldlenp, cfg);
+            }
+            return ret;
         }
     }
     return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
@@ -155,7 +208,6 @@ static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void
 static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (name && namelen >= 2 && !newp && cfg.enabled) {
-        // Hardware & kernel sysctls
         if (cfg.spoofDeviceProfile && cfg.spoofSysctlAndUname) {
             if (name[0] == CTL_HW) {
                 switch (name[1]) {
@@ -168,6 +220,10 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
                         return lc_write_i32_sysctl((int32_t)cfg.cpuCount, oldp, oldlenp);
                     case HW_MEMSIZE:
                         return lc_write_u64_sysctl(cfg.memoryBytes, oldp, oldlenp);
+                    case HW_PHYSMEM: {
+                        int32_t pm = (cfg.memoryBytes > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)cfg.memoryBytes;
+                        return lc_write_i32_sysctl(pm, oldp, oldlenp);
+                    }
                     default:
                         break;
                 }
@@ -187,10 +243,16 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
                         return lc_write_cstr_sysctl(cfg.deviceName.UTF8String, oldp, oldlenp);
                     case KERN_VERSION:
                         if (lc_should_spoof_os_version(cfg) && cfg.darwinRelease.length > 0) {
-                            NSString *verStr = [NSString stringWithFormat:@"Darwin Kernel Version %@: root:xnu-11215.81.4~3/RELEASE_ARM64_T8130", cfg.darwinRelease];
-                            return lc_write_cstr_sysctl(verStr.UTF8String, oldp, oldlenp);
+                            return lc_write_cstr_sysctl(lc_effective_xnu_version(cfg).UTF8String, oldp, oldlenp);
                         }
                         break;
+                    case KERN_BOOTTIME: {
+                        int ret = orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+                        if (ret == 0 && oldp) {
+                            lc_shift_boottime(oldp, oldlenp, cfg);
+                        }
+                        return ret;
+                    }
                     default:
                         break;
                 }
@@ -206,54 +268,123 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
     return ret;
 }
 
-#pragma mark - MobileGestalt hooks
+#pragma mark - MobileGestalt hooks (verified Base64(MD5("MGCopyAnswer" + key)) hashes)
 
 static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef property) = NULL;
 static CFTypeRef (*orig_MGCopyAnswerWithError)(CFStringRef property, int *error) = NULL;
 static CFStringRef (*orig_MGGetStringAnswer)(CFStringRef property) = NULL;
 
+static uint64_t lc_mix64(uint64_t x) {
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static NSString *lc_synthetic_udid(LCPrivacyRuntimeConfig *cfg) {
+    // Realistic modern Apple Silicon UDID format: 000081XX-00XXXXXXXXXXXXXXXX
+    NSString *chipHex = @"00008130";
+    if ([cfg.socId isEqualToString:@"T8140"]) chipHex = @"00008140";
+    else if ([cfg.socId isEqualToString:@"T8120"]) chipHex = @"00008120";
+    else if ([cfg.socId isEqualToString:@"T8110"]) chipHex = @"00008110";
+    uint64_t h = lc_mix64(cfg.fingerprintSeed ^ 0x55444944ULL);
+    return [NSString stringWithFormat:@"%@-00%014llX", chipHex, (unsigned long long)(h & 0x00FFFFFFFFFFFFFFULL)];
+}
+
+static NSString *lc_synthetic_alnum(uint64_t seed, NSUInteger length) {
+    // Apple randomized serial alphabet (uppercase letters/digits excluding confusing 0/O/I/1)
+    static const char kAlphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const size_t alphaLen = sizeof(kAlphabet) - 1;
+    char buf[32] = {0};
+    if (length >= sizeof(buf)) length = sizeof(buf) - 1;
+    uint64_t s = lc_mix64(seed);
+    for (NSUInteger i = 0; i < length; i++) {
+        s = lc_mix64(s + i * 0x9E3779B97F4A7C15ULL);
+        buf[i] = kAlphabet[s % alphaLen];
+    }
+    return @(buf);
+}
+
+static NSString *lc_synthetic_mac(uint64_t seed, uint8_t offset) {
+    uint64_t s = lc_mix64(seed ^ 0x4D414300ULL);
+    uint8_t b0 = (uint8_t)(((s >> 0) & 0xFC) | 0x02); // locally administered unicast
+    uint8_t b1 = (uint8_t)((s >> 8) & 0xFF);
+    uint8_t b2 = (uint8_t)((s >> 16) & 0xFF);
+    uint8_t b3 = (uint8_t)((s >> 24) & 0xFF);
+    uint8_t b4 = (uint8_t)((s >> 32) & 0xFF);
+    uint8_t b5 = (uint8_t)(((s >> 40) + offset) & 0xFF);
+    return [NSString stringWithFormat:@"%02x:%02x:%02x:%02x:%02x:%02x", b0, b1, b2, b3, b4, b5];
+}
+
 static id lc_spoofed_gestalt_value(NSString *key) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (!key || !cfg.enabled || !cfg.spoofDeviceProfile || !cfg.spoofMobileGestalt) return nil;
 
+    // ProductType
     if ([key isEqualToString:@"ProductType"] || [key isEqualToString:@"h9jDsbgj7xIVeIQ8S3/X3Q"]) {
         return cfg.devicePresetId;
     }
-    if ([key isEqualToString:@"HardwareModel"] || [key isEqualToString:@"/YYygAofPDbhrwToVsXdeA"]) {
+    // HardwareModel & HWModelStr
+    if ([key isEqualToString:@"HardwareModel"] || [key isEqualToString:@"2/Q5f5zB6Zyq5NLRO8IZzA"] ||
+        [key isEqualToString:@"HWModelStr"] || [key isEqualToString:@"/YYygAofPDbhrwToVsXdeA"]) {
         return cfg.hwModel;
     }
-    if ([key isEqualToString:@"DeviceName"] || [key isEqualToString:@"UserAssignedDeviceName"] ||
-        [key isEqualToString:@"ivIu8YTDnBSrYv/SN4G8Ag"]) {
+    // DeviceName & UserAssignedDeviceName
+    if ([key isEqualToString:@"DeviceName"] || [key isEqualToString:@"rkqlwPcRHwixY4gapPjanw"] ||
+        [key isEqualToString:@"UserAssignedDeviceName"] || [key isEqualToString:@"ghpAuGJlPoauWijdtPi7sQ"]) {
         return cfg.deviceName;
     }
-    if ([key isEqualToString:@"ProductVersion"] || [key isEqualToString:@"mZfUC7qo4pURNhyMHZ62RQ"]) {
+    // ProductName (always "iPhone OS" on iPhone)
+    if ([key isEqualToString:@"ProductName"] || [key isEqualToString:@"ivIu8YTDnBSrYv/SN4G8Ag"]) {
+        return @"iPhone OS";
+    }
+    // ProductVersion
+    if ([key isEqualToString:@"ProductVersion"] || [key isEqualToString:@"qNNddlUK+B/YlooNoymwgA"]) {
         return lc_should_spoof_os_version(cfg) ? cfg.systemVersion : nil;
     }
-    if ([key isEqualToString:@"BuildVersion"] || [key isEqualToString:@"m+FD6mX8VTIwyWEZoHUEQg"]) {
+    // BuildVersion
+    if ([key isEqualToString:@"BuildVersion"] || [key isEqualToString:@"mZfUC7qo4pURNhyMHZ62RQ"]) {
         return (lc_should_spoof_os_version(cfg) && cfg.buildVersion.length > 0) ? cfg.buildVersion : nil;
     }
-    if ([key isEqualToString:@"MarketingProductName"]) {
+    // MarketingProductName
+    if ([key isEqualToString:@"MarketingProductName"] || [key isEqualToString:@"j9Th5smJpdztHwc+i39zIg"]) {
         return cfg.deviceDisplayName;
     }
+    // DeviceClass
     if ([key isEqualToString:@"DeviceClass"] || [key isEqualToString:@"+3Uf0Pm5F8Xy7Onyvko0vA"]) {
         return @"iPhone";
     }
-    if ([key isEqualToString:@"UniqueDeviceID"] || [key isEqualToString:@"SerialNumber"] ||
-        [key isEqualToString:@"nFRqKto/RuQAV1P+0/qkBA"] || [key isEqualToString:@"mlb-serial-number"]) {
-        // Stable synthetic hex derived from container's spoofed IDFV
-        return [cfg.spoofedIDFV stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    // UniqueDeviceID (NSString)
+    if ([key isEqualToString:@"UniqueDeviceID"] || [key isEqualToString:@"re6Zb+zwFKJNlkQTUeT+/w"]) {
+        return lc_synthetic_udid(cfg);
     }
-    if ([key isEqualToString:@"WifiAddress"] || [key isEqualToString:@"BluetoothAddress"] ||
-        [key isEqualToString:@"EthernetMacAddress"]) {
-        // Locally administered synthetic MAC derived from fingerprintSeed
-        uint64_t s = cfg.fingerprintSeed;
-        return [NSString stringWithFormat:@"%02x:%02x:%02x:%02x:%02x:%02x",
-                (unsigned)(((s >> 0) & 0xFC) | 0x02),
-                (unsigned)((s >> 8) & 0xFF),
-                (unsigned)((s >> 16) & 0xFF),
-                (unsigned)((s >> 24) & 0xFF),
-                (unsigned)((s >> 32) & 0xFF),
-                (unsigned)((s >> 40) & 0xFF)];
+    // UniqueDeviceIDData (MUST return NSData / CFDataRef, never NSString!)
+    if ([key isEqualToString:@"UniqueDeviceIDData"] || [key isEqualToString:@"nFRqKto/RuQAV1P+0/qkBA"]) {
+        return [lc_synthetic_udid(cfg) dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    // SerialNumber (10-char randomized Apple serial)
+    if ([key isEqualToString:@"SerialNumber"] || [key isEqualToString:@"VasUgeSzVyHdB27g2XpN0g"]) {
+        return lc_synthetic_alnum(cfg.fingerprintSeed ^ 0x53455249ULL, 10);
+    }
+    // mlb-serial-number (17-char MLB serial)
+    if ([key isEqualToString:@"mlb-serial-number"] || [key isEqualToString:@"7swHucKkzBmRUtOTWEh1dg"]) {
+        return lc_synthetic_alnum(cfg.fingerprintSeed ^ 0x4D4C4253ULL, 17);
+    }
+    // InverseDeviceID
+    if ([key isEqualToString:@"InverseDeviceID"] || [key isEqualToString:@"frZQaeyWLUvLjeuEK43hmg"]) {
+        uint64_t h1 = lc_mix64(cfg.fingerprintSeed ^ 0x1111ULL);
+        uint64_t h2 = lc_mix64(cfg.fingerprintSeed ^ 0x2222ULL);
+        return [NSString stringWithFormat:@"%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2];
+    }
+    // Distinct MAC addresses per interface (Wi-Fi, Bluetooth = Wi-Fi+1, Ethernet = Wi-Fi+2)
+    if ([key isEqualToString:@"WifiAddress"] || [key isEqualToString:@"gI6iODv8MZuiP0IA+efJCw"]) {
+        return lc_synthetic_mac(cfg.fingerprintSeed, 0);
+    }
+    if ([key isEqualToString:@"BluetoothAddress"] || [key isEqualToString:@"k5lVWbXuiZHLA17KGiVUAA"]) {
+        return lc_synthetic_mac(cfg.fingerprintSeed, 1);
+    }
+    if ([key isEqualToString:@"EthernetMacAddress"] || [key isEqualToString:@"VG9TCKNqNLCHk0J6zTkuVQ"]) {
+        return lc_synthetic_mac(cfg.fingerprintSeed, 2);
     }
     return nil;
 }
@@ -378,6 +509,15 @@ static void *hook_MTLCreateSystemDefaultDevice(void) {
     return [self lcpriv_operatingSystemVersion];
 }
 
+- (BOOL)lcpriv_isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion)version {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (lc_should_spoof_os_version(cfg)) {
+        NSOperatingSystemVersion cur = lc_parse_os_version(cfg.systemVersion);
+        return lc_compare_os_version(cur, version) >= 0;
+    }
+    return [self lcpriv_isOperatingSystemAtLeastVersion:version];
+}
+
 - (NSString *)lcpriv_operatingSystemVersionString {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (lc_should_spoof_os_version(cfg)) {
@@ -412,11 +552,44 @@ static void *hook_MTLCreateSystemDefaultDevice(void) {
 
 @end
 
-#pragma mark - NSTimeZone & NSLocale hooks
+#pragma mark - NSTimeZone, NSLocale, NSCalendar & CoreFoundation hooks
 
 static NSTimeZone *gSpoofedTimeZone = nil;
 static NSLocale *gSpoofedLocale = nil;
 static NSArray<NSString *> *gSpoofedLanguages = nil;
+
+static CFLocaleRef (*orig_CFLocaleCopyCurrent)(void) = CFLocaleCopyCurrent;
+static CFArrayRef (*orig_CFLocaleCopyPreferredLanguages)(void) = CFLocaleCopyPreferredLanguages;
+static CFTimeZoneRef (*orig_CFTimeZoneCopySystem)(void) = CFTimeZoneCopySystem;
+static CFTimeZoneRef (*orig_CFTimeZoneCopyDefault)(void) = CFTimeZoneCopyDefault;
+
+static CFLocaleRef hook_CFLocaleCopyCurrent(void) {
+    if (gSpoofedLocale) {
+        return (CFLocaleRef)CFBridgingRetain(gSpoofedLocale);
+    }
+    return orig_CFLocaleCopyCurrent();
+}
+
+static CFArrayRef hook_CFLocaleCopyPreferredLanguages(void) {
+    if (gSpoofedLanguages) {
+        return (CFArrayRef)CFBridgingRetain(gSpoofedLanguages);
+    }
+    return orig_CFLocaleCopyPreferredLanguages();
+}
+
+static CFTimeZoneRef hook_CFTimeZoneCopySystem(void) {
+    if (gSpoofedTimeZone) {
+        return (CFTimeZoneRef)CFBridgingRetain(gSpoofedTimeZone);
+    }
+    return orig_CFTimeZoneCopySystem();
+}
+
+static CFTimeZoneRef hook_CFTimeZoneCopyDefault(void) {
+    if (gSpoofedTimeZone) {
+        return (CFTimeZoneRef)CFBridgingRetain(gSpoofedTimeZone);
+    }
+    return orig_CFTimeZoneCopyDefault();
+}
 
 @implementation NSTimeZone (LCPrivacySpoof)
 
@@ -456,6 +629,32 @@ static NSArray<NSString *> *gSpoofedLanguages = nil;
 
 @end
 
+@implementation NSCalendar (LCPrivacySpoof)
+
++ (NSCalendar *)lcpriv_currentCalendar {
+    NSCalendar *cal = [self lcpriv_currentCalendar];
+    if (gSpoofedTimeZone || gSpoofedLocale) {
+        NSCalendar *copy = [cal copy];
+        if (gSpoofedTimeZone) copy.timeZone = gSpoofedTimeZone;
+        if (gSpoofedLocale) copy.locale = gSpoofedLocale;
+        return copy;
+    }
+    return cal;
+}
+
++ (NSCalendar *)lcpriv_autoupdatingCurrentCalendar {
+    NSCalendar *cal = [self lcpriv_autoupdatingCurrentCalendar];
+    if (gSpoofedTimeZone || gSpoofedLocale) {
+        NSCalendar *copy = [cal copy];
+        if (gSpoofedTimeZone) copy.timeZone = gSpoofedTimeZone;
+        if (gSpoofedLocale) copy.locale = gSpoofedLocale;
+        return copy;
+    }
+    return cal;
+}
+
+@end
+
 #pragma mark - Late Class Hooks (AdSupport / AppTrackingTransparency)
 
 static BOOL gAdSupportHooked = NO;
@@ -464,12 +663,19 @@ static NSUUID *(*orig_ASIdManager_advertisingIdentifier)(id, SEL) = NULL;
 static BOOL (*orig_ASIdManager_isTrackingEnabled)(id, SEL) = NULL;
 static NSUInteger (*orig_ATT_trackingAuthorizationStatus)(id, SEL) = NULL;
 
+static BOOL lc_effective_idfa_is_spoofed(LCPrivacyRuntimeConfig *cfg) {
+    // Coherent iOS 14.5+ semantics: if ATT is denied, IDFA MUST be zeroed.
+    return cfg.enabled && cfg.spoofIDFA && !cfg.denyATTTracking &&
+           [cfg.idfaMode isEqualToString:@"spoofed"] && cfg.spoofedIDFA.length > 0;
+}
+
 static NSUUID *hook_ASIdManager_advertisingIdentifier(id self, SEL _cmd) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofIDFA) {
-        if ([cfg.idfaMode isEqualToString:@"zero"]) {
+    if (cfg.enabled && (cfg.spoofIDFA || cfg.denyATTTracking)) {
+        if (cfg.denyATTTracking || [cfg.idfaMode isEqualToString:@"zero"]) {
             return [[NSUUID alloc] initWithUUIDString:@"00000000-0000-0000-0000-000000000000"];
-        } else if ([cfg.idfaMode isEqualToString:@"spoofed"] && cfg.spoofedIDFA.length > 0) {
+        }
+        if (lc_effective_idfa_is_spoofed(cfg)) {
             NSUUID *u = [[NSUUID alloc] initWithUUIDString:cfg.spoofedIDFA];
             if (u) return u;
         }
@@ -480,17 +686,18 @@ static NSUUID *hook_ASIdManager_advertisingIdentifier(id self, SEL _cmd) {
 
 static BOOL hook_ASIdManager_isTrackingEnabled(id self, SEL _cmd) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.spoofIDFA) {
-        if ([cfg.idfaMode isEqualToString:@"zero"]) return NO;
-        if ([cfg.idfaMode isEqualToString:@"spoofed"]) return YES;
+    if (cfg.enabled && (cfg.spoofIDFA || cfg.denyATTTracking)) {
+        if (cfg.denyATTTracking || [cfg.idfaMode isEqualToString:@"zero"]) return NO;
+        if (lc_effective_idfa_is_spoofed(cfg)) return YES;
     }
     return orig_ASIdManager_isTrackingEnabled ? orig_ASIdManager_isTrackingEnabled(self, _cmd) : NO;
 }
 
 static NSUInteger hook_ATT_trackingAuthorizationStatus(id self, SEL _cmd) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.enabled && cfg.denyATTTracking) {
-        return 2; // ATTrackingManagerAuthorizationStatusDenied
+    if (cfg.enabled) {
+        if (cfg.denyATTTracking) return 2; // ATTrackingManagerAuthorizationStatusDenied
+        if (lc_effective_idfa_is_spoofed(cfg)) return 3; // ATTrackingManagerAuthorizationStatusAuthorized
     }
     return orig_ATT_trackingAuthorizationStatus ? orig_ATT_trackingAuthorizationStatus(self, _cmd) : 2;
 }
@@ -498,8 +705,10 @@ static NSUInteger hook_ATT_trackingAuthorizationStatus(id self, SEL _cmd) {
 static void hook_ATT_requestTrackingAuthorization(id self, SEL _cmd, void (^completion)(NSUInteger status)) {
     (void)self; (void)_cmd;
     if (completion) {
+        LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+        NSUInteger status = (!cfg.denyATTTracking && lc_effective_idfa_is_spoofed(cfg)) ? 3 : 2;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(2); // ATTrackingManagerAuthorizationStatusDenied
+            completion(status);
         });
     }
 }
@@ -508,7 +717,7 @@ void LCDeviceSpoofApplyLateClassHooks(void) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (!cfg.enabled) return;
 
-    if (!gAdSupportHooked && cfg.spoofIDFA) {
+    if (!gAdSupportHooked && (cfg.spoofIDFA || cfg.denyATTTracking)) {
         Class cls = objc_getClass("ASIdentifierManager");
         if (cls) {
             gAdSupportHooked = YES;
@@ -525,7 +734,7 @@ void LCDeviceSpoofApplyLateClassHooks(void) {
         }
     }
 
-    if (!gATTHooked && cfg.denyATTTracking) {
+    if (!gATTHooked && (cfg.denyATTTracking || lc_effective_idfa_is_spoofed(cfg))) {
         Class cls = objc_getClass("ATTrackingManager");
         if (cls) {
             gATTHooked = YES;
@@ -574,6 +783,7 @@ void LCDeviceSpoofHooksInit(void) {
         swizzle(UIDevice.class, @selector(systemVersion), @selector(lcpriv_systemVersion));
 
         lc_swizzle_process_info_method(@selector(operatingSystemVersion), @selector(lcpriv_operatingSystemVersion));
+        lc_swizzle_process_info_method(@selector(isOperatingSystemAtLeastVersion:), @selector(lcpriv_isOperatingSystemAtLeastVersion:));
         lc_swizzle_process_info_method(@selector(operatingSystemVersionString), @selector(lcpriv_operatingSystemVersionString));
         lc_swizzle_process_info_method(@selector(processorCount), @selector(lcpriv_processorCount));
         lc_swizzle_process_info_method(@selector(activeProcessorCount), @selector(lcpriv_activeProcessorCount));
@@ -623,7 +833,7 @@ void LCDeviceSpoofHooksInit(void) {
         }
     }
 
-    // 5. Locale & TimeZone
+    // 5. Locale, TimeZone, Calendar & CoreFoundation
     if (cfg.spoofLocaleAndTimezone) {
         if (cfg.timezoneIdentifier.length > 0) {
             NSTimeZone *tz = [NSTimeZone timeZoneWithName:cfg.timezoneIdentifier];
@@ -635,6 +845,8 @@ void LCDeviceSpoofHooksInit(void) {
                 swizzleClassMethod(NSTimeZone.class, @selector(localTimeZone), @selector(lcpriv_localTimeZone));
                 swizzleClassMethod(NSTimeZone.class, @selector(systemTimeZone), @selector(lcpriv_systemTimeZone));
                 swizzleClassMethod(NSTimeZone.class, @selector(defaultTimeZone), @selector(lcpriv_defaultTimeZone));
+                litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, CFTimeZoneCopySystem, hook_CFTimeZoneCopySystem, nil);
+                litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, CFTimeZoneCopyDefault, hook_CFTimeZoneCopyDefault, nil);
             }
         }
         if (cfg.localeIdentifier.length > 0) {
@@ -643,11 +855,17 @@ void LCDeviceSpoofHooksInit(void) {
                 gSpoofedLocale = loc;
                 swizzleClassMethod(NSLocale.class, @selector(currentLocale), @selector(lcpriv_currentLocale));
                 swizzleClassMethod(NSLocale.class, @selector(autoupdatingCurrentLocale), @selector(lcpriv_autoupdatingCurrentLocale));
+                litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, CFLocaleCopyCurrent, hook_CFLocaleCopyCurrent, nil);
             }
         }
         if (cfg.languageCode.length > 0) {
             gSpoofedLanguages = @[cfg.languageCode];
             swizzleClassMethod(NSLocale.class, @selector(preferredLanguages), @selector(lcpriv_preferredLanguages));
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, CFLocaleCopyPreferredLanguages, hook_CFLocaleCopyPreferredLanguages, nil);
+        }
+        if (gSpoofedTimeZone || gSpoofedLocale) {
+            swizzleClassMethod(NSCalendar.class, @selector(currentCalendar), @selector(lcpriv_currentCalendar));
+            swizzleClassMethod(NSCalendar.class, @selector(autoupdatingCurrentCalendar), @selector(lcpriv_autoupdatingCurrentCalendar));
         }
     }
 

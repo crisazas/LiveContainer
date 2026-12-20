@@ -18,6 +18,9 @@ struct LCPrivacyProfileView: View {
     @State private var idfaText: String = ""
     @State private var isBatchUpdating: Bool = false
     @State private var initialProfileSnapshot: LCPrivacyProfile? = nil
+    @State private var initialIdfvSnapshot: String? = nil
+    @State private var initialSpoofIdfvSnapshot: Bool = true
+    @State private var initialIsolateAppGroupSnapshot: Bool = true
 
     var body: some View {
         Form {
@@ -135,7 +138,12 @@ struct LCPrivacyProfileView: View {
                                 Text(mode.displayName).tag(mode)
                             }
                         }
-                        .onChange(of: container.privacyProfile.idfaMode) { _ in onSave() }
+                        .onChange(of: container.privacyProfile.idfaMode) { newMode in
+                            if newMode == .spoofed && container.privacyProfile.denyATTTracking {
+                                container.privacyProfile.denyATTTracking = false
+                            }
+                            onSave()
+                        }
 
                         if container.privacyProfile.idfaMode == .spoofed {
                             HStack {
@@ -258,7 +266,7 @@ struct LCPrivacyProfileView: View {
                 } header: {
                     Text("Firewall de Privacidad")
                 } footer: {
-                    Text("Oculta portapapeles real, SSID Wi-Fi, operador, contactos, fotos, calendario y sensores entregando respuestas vacías o sintéticas.")
+                    Text("Oculta portapapeles real, SSID Wi-Fi, operador, contactos, fotos, cámara/micrófono y calendario entregando respuestas vacías. GPS sintético está desactivado por defecto para coincidir con tu IP directa.")
                 }
 
                 // MARK: - Network & Proxy
@@ -391,11 +399,19 @@ struct LCPrivacyProfileView: View {
         .onAppear {
             syncTextFields()
             initialProfileSnapshot = container.privacyProfile
+            initialIdfvSnapshot = container.spoofedIdentifier
+            initialSpoofIdfvSnapshot = container.spoofIdentifierForVendor
+            initialIsolateAppGroupSnapshot = container.isolateAppGroup
         }
         .onDisappear {
             commitPort()
             commitCoordinates()
-            if initialProfileSnapshot != container.privacyProfile {
+            commitIdentifiers()
+            let changed = initialProfileSnapshot != container.privacyProfile ||
+                initialIdfvSnapshot != container.spoofedIdentifier ||
+                initialSpoofIdfvSnapshot != container.spoofIdentifierForVendor ||
+                initialIsolateAppGroupSnapshot != container.isolateAppGroup
+            if changed {
                 onSave()
             }
         }
@@ -426,8 +442,19 @@ struct LCPrivacyProfileView: View {
         }
     }
 
+    private func commitIdentifiers() {
+        let trimmedIdfv = idfvText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let uuid = UUID(uuidString: trimmedIdfv) {
+            container.spoofedIdentifier = uuid.uuidString
+        }
+        let trimmedIdfa = idfaText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let uuid = UUID(uuidString: trimmedIdfa) {
+            container.privacyProfile.spoofedIDFA = uuid.uuidString
+        }
+    }
+
     private func removeWebDataStoreSafely(_ uuidString: String) {
-        LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: uuidString)
+        LCPrivacyProfile.cleanupWebDataStoreFolder(uuidString: uuidString, containerURL: container.containerURL)
     }
 
     private func randomizeAll() {

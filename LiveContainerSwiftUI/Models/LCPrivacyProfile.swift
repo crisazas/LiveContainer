@@ -11,6 +11,7 @@ struct LCDevicePreset: Identifiable, Hashable {
     let id: String              // e.g. "iPhone16,1" (hw.machine / utsname.machine)
     let displayName: String     // e.g. "iPhone 15 Pro"
     let hwModel: String         // e.g. "D83AP" (hw.model)
+    let socId: String           // e.g. "T8130" (ARM64 kernel target)
     let gpuName: String         // e.g. "Apple A17 Pro GPU"
     let cpuCount: Int           // logical/physical cores
     let memoryGB: Int           // RAM in GB
@@ -23,15 +24,15 @@ struct LCDevicePreset: Identifiable, Hashable {
     }
 
     static let catalog: [LCDevicePreset] = [
-        LCDevicePreset(id: "iPhone17,1", displayName: "iPhone 16 Pro", hwModel: "D93AP", gpuName: "Apple A18 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 402, screenHeight: 874, screenScale: 3),
-        LCDevicePreset(id: "iPhone17,2", displayName: "iPhone 16 Pro Max", hwModel: "D94AP", gpuName: "Apple A18 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 440, screenHeight: 956, screenScale: 3),
-        LCDevicePreset(id: "iPhone17,3", displayName: "iPhone 16", hwModel: "D47AP", gpuName: "Apple A18 GPU", cpuCount: 6, memoryGB: 8, screenWidth: 393, screenHeight: 852, screenScale: 3),
-        LCDevicePreset(id: "iPhone17,4", displayName: "iPhone 16 Plus", hwModel: "D48AP", gpuName: "Apple A18 GPU", cpuCount: 6, memoryGB: 8, screenWidth: 430, screenHeight: 932, screenScale: 3),
-        LCDevicePreset(id: "iPhone16,1", displayName: "iPhone 15 Pro", hwModel: "D83AP", gpuName: "Apple A17 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 393, screenHeight: 852, screenScale: 3),
-        LCDevicePreset(id: "iPhone16,2", displayName: "iPhone 15 Pro Max", hwModel: "D84AP", gpuName: "Apple A17 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 430, screenHeight: 932, screenScale: 3),
-        LCDevicePreset(id: "iPhone15,4", displayName: "iPhone 15", hwModel: "D37AP", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 393, screenHeight: 852, screenScale: 3),
-        LCDevicePreset(id: "iPhone15,2", displayName: "iPhone 14 Pro", hwModel: "D73AP", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 393, screenHeight: 852, screenScale: 3),
-        LCDevicePreset(id: "iPhone14,7", displayName: "iPhone 14", hwModel: "D27AP", gpuName: "Apple A15 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 390, screenHeight: 844, screenScale: 3),
+        LCDevicePreset(id: "iPhone17,1", displayName: "iPhone 16 Pro", hwModel: "D93AP", socId: "T8140", gpuName: "Apple A18 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 402, screenHeight: 874, screenScale: 3),
+        LCDevicePreset(id: "iPhone17,2", displayName: "iPhone 16 Pro Max", hwModel: "D94AP", socId: "T8140", gpuName: "Apple A18 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 440, screenHeight: 956, screenScale: 3),
+        LCDevicePreset(id: "iPhone17,3", displayName: "iPhone 16", hwModel: "D47AP", socId: "T8140", gpuName: "Apple A18 GPU", cpuCount: 6, memoryGB: 8, screenWidth: 393, screenHeight: 852, screenScale: 3),
+        LCDevicePreset(id: "iPhone17,4", displayName: "iPhone 16 Plus", hwModel: "D48AP", socId: "T8140", gpuName: "Apple A18 GPU", cpuCount: 6, memoryGB: 8, screenWidth: 430, screenHeight: 932, screenScale: 3),
+        LCDevicePreset(id: "iPhone16,1", displayName: "iPhone 15 Pro", hwModel: "D83AP", socId: "T8130", gpuName: "Apple A17 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 393, screenHeight: 852, screenScale: 3),
+        LCDevicePreset(id: "iPhone16,2", displayName: "iPhone 15 Pro Max", hwModel: "D84AP", socId: "T8130", gpuName: "Apple A17 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 430, screenHeight: 932, screenScale: 3),
+        LCDevicePreset(id: "iPhone15,4", displayName: "iPhone 15", hwModel: "D37AP", socId: "T8120", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 393, screenHeight: 852, screenScale: 3),
+        LCDevicePreset(id: "iPhone15,2", displayName: "iPhone 14 Pro", hwModel: "D73AP", socId: "T8120", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 393, screenHeight: 852, screenScale: 3),
+        LCDevicePreset(id: "iPhone14,7", displayName: "iPhone 14", hwModel: "D27AP", socId: "T8110", gpuName: "Apple A15 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 390, screenHeight: 844, screenScale: 3),
     ]
 
     static func find(_ id: String) -> LCDevicePreset {
@@ -135,9 +136,9 @@ struct LCPrivacyProfile: Equatable {
     var localeIdentifier: String = "en_US"
     var languageCode: String = "en-US"
 
-    // Privacy Firewall (clipboard OFF by default; GPS & TCC ON by default)
+    // Privacy Firewall (clipboard & GPS OFF by default for direct IP parity; TCC ON by default)
     var isolatePasteboard: Bool = false
-    var spoofLocation: Bool = true
+    var spoofLocation: Bool = false
     var fakeLatitude: Double = 40.7128
     var fakeLongitude: Double = -74.0060
     var firewallTCC: Bool = true
@@ -218,15 +219,31 @@ struct LCPrivacyProfile: Equatable {
         return profile
     }
 
-    static func cleanupWebDataStoreFolder(uuidString: String) {
-        guard !uuidString.isEmpty, UUID(uuidString: uuidString) != nil else { return }
+    static func cleanupWebDataStoreFolder(uuidString: String, containerURL: URL? = nil) {
         let fm = FileManager.default
-        if let libDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first {
-            let storeDir = libDir
-                .appendingPathComponent("WebKit", isDirectory: true)
-                .appendingPathComponent("WebsiteData", isDirectory: true)
-                .appendingPathComponent("Store", isDirectory: true)
-                .appendingPathComponent(uuidString, isDirectory: true)
+        var uuidsToRemove = Set<String>()
+        if !uuidString.isEmpty, UUID(uuidString: uuidString) != nil {
+            uuidsToRemove.insert(uuidString)
+        }
+        if let containerURL {
+            let derivedPlist = containerURL.appendingPathComponent("LCWebDataStores.plist")
+            if let arr = NSArray(contentsOf: derivedPlist) as? [String] {
+                for u in arr where UUID(uuidString: u) != nil {
+                    uuidsToRemove.insert(u)
+                }
+            }
+            try? fm.removeItem(at: derivedPlist)
+        }
+        guard !uuidsToRemove.isEmpty,
+              let libDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let storeRoot = libDir
+            .appendingPathComponent("WebKit", isDirectory: true)
+            .appendingPathComponent("WebsiteData", isDirectory: true)
+            .appendingPathComponent("Store", isDirectory: true)
+        for u in uuidsToRemove {
+            let storeDir = storeRoot.appendingPathComponent(u, isDirectory: true)
             if fm.fileExists(atPath: storeDir.path) {
                 try? fm.removeItem(at: storeDir)
             }
@@ -298,6 +315,7 @@ struct LCPrivacyProfile: Equatable {
 
     mutating func applyRegionPreset(_ preset: LCRegionPreset) {
         spoofLocaleAndTimezone = true
+        spoofLocation = true
         timezoneIdentifier = preset.timezoneIdentifier
         localeIdentifier = preset.localeIdentifier
         languageCode = preset.languageCode
@@ -324,6 +342,7 @@ struct LCPrivacyProfile: Equatable {
             "devicePresetId": preset.id,
             "deviceDisplayName": preset.displayName,
             "hwModel": preset.hwModel,
+            "socId": preset.socId,
             "gpuName": preset.gpuName,
             "cpuCount": preset.cpuCount,
             "memoryBytes": NSNumber(value: preset.memoryBytes),
