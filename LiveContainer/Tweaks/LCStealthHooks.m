@@ -72,7 +72,8 @@ static int (*orig_proc_pidpath)(int pid, void *buffer, uint32_t buffersize) = NU
 static int (*orig_proc_name)(int pid, void *buffer, uint32_t buffersize) = NULL;
 static const char *(*orig_getprogname)(void) = getprogname;
 static char *(*orig_getenv)(const char *name) = getenv;
-static int (*orig_dladdr)(const void *addr, Dl_info *info) = dladdr;
+static int (*orig_dladdr)(const void *addr, Dl_info *info) = NULL;
+static __thread bool gInDladdrHook = false;
 
 static bool lc_is_hidden_env_key(const char *name) {
     if (!name) return false;
@@ -158,7 +159,12 @@ static bool lc_path_exposes_host(const char *path) {
 }
 
 static int hook_dladdr(const void *addr, Dl_info *info) {
+    if (!orig_dladdr || gInDladdrHook) {
+        return 0;
+    }
+    gInDladdrHook = true;
     int ret = orig_dladdr(addr, info);
+    gInDladdrHook = false;
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (ret != 0 && info && info->dli_fname && cfg.enabled && cfg.stealthHideLiveContainer) {
         if (lc_path_exposes_host(info->dli_fname)) {
@@ -436,6 +442,9 @@ void LCStealthHooksInit(NSString *guestBundlePath, NSString *guestHomePath) {
         strlcpy(gGuestBundlePathBuf, gGuestBundlePath.fileSystemRepresentation, sizeof(gGuestBundlePathBuf));
     }
 
+    // Resolve real dladdr pointer BEFORE rebinding so compiler cannot constant-fold calls into GOT stubs
+    orig_dladdr = (int (*)(const void *, Dl_info *))dlsym(RTLD_DEFAULT, "dladdr");
+
     if (cfg.stealthProcessAndPaths) {
         orig_proc_pidpath = dlsym(RTLD_DEFAULT, "proc_pidpath");
         if (orig_proc_pidpath) {
@@ -459,8 +468,8 @@ void LCStealthHooksInit(NSString *guestBundlePath, NSString *guestHomePath) {
         }
     }
 
-    if (cfg.stealthHideLiveContainer) {
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dladdr, hook_dladdr, nil);
+    if (cfg.stealthHideLiveContainer && orig_dladdr) {
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, orig_dladdr, hook_dladdr, nil);
     }
 
     if (cfg.spoofEntitlementsAndSigning) {

@@ -754,6 +754,10 @@ void LCDeviceSpoofApplyLateClassHooks(void) {
 #pragma mark - Initialization
 
 static void lc_swizzle_process_info_method(SEL origSel, SEL hookSel) {
+    if (!class_getInstanceMethod(NSProcessInfo.class, origSel) ||
+        !class_getInstanceMethod(NSProcessInfo.class, hookSel)) {
+        return;
+    }
     swizzle(NSProcessInfo.class, origSel, hookSel);
     Class runtimeCls = [NSProcessInfo.processInfo class];
     if (runtimeCls && runtimeCls != NSProcessInfo.class) {

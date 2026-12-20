@@ -712,10 +712,15 @@ static void lc_swizzle_method_once(Class targetCls, SEL origSel, SEL hookSel, NS
 
     Method mHook = class_getInstanceMethod(NSURLSessionConfiguration.class, hookSel);
     if (!mHook) return;
-    if (targetCls != NSURLSessionConfiguration.class && !class_getInstanceMethod(targetCls, hookSel)) {
+    // Add hookSel directly onto targetCls (ignoring inherited superclass implementation)
+    // so exchanging targetCls's own origSel never mutates NSURLSessionConfiguration's method.
+    if (targetCls != NSURLSessionConfiguration.class) {
         class_addMethod(targetCls, hookSel, method_getImplementation(mHook), method_getTypeEncoding(mHook));
     }
-    swizzle(targetCls, origSel, hookSel);
+    Method targetHook = class_getInstanceMethod(targetCls, hookSel);
+    if (targetHook && mOrig != targetHook) {
+        method_exchangeImplementations(mOrig, targetHook);
+    }
 }
 
 static void lc_swizzle_session_config_class(Class targetCls, NSMutableSet<NSValue *> *seenMethods) {

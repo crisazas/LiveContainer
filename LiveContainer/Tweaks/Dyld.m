@@ -5,6 +5,7 @@
 //  Created by s s on 2025/2/7.
 //
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #import "../../litehook/src/litehook.h"
@@ -125,6 +126,7 @@ const char* hook_dyld_get_image_name(uint32_t image_index) {
 }
 
 void hideLiveContainerImageCallback(const struct mach_header* header, intptr_t vmaddr_slide) {
+    static atomic_uint gHiddenImageSeq = 0;
     Dl_info info;
     if (!dladdr(header, &info) || !info.dli_fname) return;
     if (!strncmp(info.dli_fname, lcMainBundlePath, strlen(lcMainBundlePath)) ||
@@ -133,25 +135,25 @@ void hideLiveContainerImageCallback(const struct mach_header* header, intptr_t v
         strstr(info.dli_fname, "CydiaSubstrate") != 0 ||
         strstr(info.dli_fname, "LiveContainerShared") != 0 ||
         strstr(info.dli_fname, "SideStoreSupport") != 0) {
-        const char *fakePath = "/usr/lib/libSystem.B.dylib";
         size_t origLen = strlen(info.dli_fname);
-        size_t copyLen = strlen(fakePath);
-        if (origLen > 0) {
-            size_t writeCap = origLen + 1;
-            kern_return_t ret = vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, writeCap, false, PROT_READ | PROT_WRITE);
-            if (ret != KERN_SUCCESS) {
-                os_thread_self_restrict_tpro_to_rw();
-            }
-            if (copyLen <= origLen) {
-                strlcpy((char *)info.dli_fname, fakePath, writeCap);
-            } else {
-                strlcpy((char *)info.dli_fname, "/usr/lib/dyld", writeCap);
-            }
-            if (ret == KERN_SUCCESS) {
-                vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, writeCap, false, PROT_READ);
-            } else {
-                os_thread_self_restrict_tpro_to_ro();
-            }
+        if (origLen == 0) return;
+        // MUST be unique per image and NEVER collide with any real dylib (e.g. /usr/lib/libSystem.B.dylib),
+        // because litehook_rebind_symbol identifies sourceHeader by matching dli_fname via strcmp().
+        uint32_t seq = atomic_fetch_add_explicit(&gHiddenImageSeq, 1, memory_order_relaxed) + 1;
+        char fakePath[64];
+        int n = snprintf(fakePath, sizeof(fakePath), "/usr/lib/libSystem.%u.dylib", seq);
+        if (n <= 0 || (size_t)n > origLen) {
+            snprintf(fakePath, sizeof(fakePath), "/usr/lib/l%u.dylib", seq);
+        }
+        if (strlen(fakePath) > origLen) return;
+        kern_return_t ret = vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, origLen + 1, false, PROT_READ | PROT_WRITE);
+        if (ret != KERN_SUCCESS) {
+            os_thread_self_restrict_tpro_to_rw();
+        }
+        strlcpy((char *)info.dli_fname, fakePath, origLen + 1);
+        // Never vm_protect back to PROT_READ on non-TPRO devices: dyld shares this pool page for future allocations.
+        if (ret != KERN_SUCCESS) {
+            os_thread_self_restrict_tpro_to_ro();
         }
     }
 }
