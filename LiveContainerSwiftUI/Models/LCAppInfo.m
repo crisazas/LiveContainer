@@ -307,6 +307,15 @@
     NSFileManager* fm = NSFileManager.defaultManager;
     NSString *execPath = [NSString stringWithFormat:@"%@/%@", appPath, _infoPlist[@"CFBundleExecutable"]];
     
+    // Capture original IPA entitlements before patching/re-signing overwrites them
+    if (!info[@"LCOriginalEntitlementsXML"]) {
+        NSString *origEntXML = getExecutableEntitlementXML(execPath);
+        if ([origEntXML isKindOfClass:NSString.class] && [origEntXML containsString:@"<plist"]) {
+            info[@"LCOriginalEntitlementsXML"] = origEntXML;
+            [self save];
+        }
+    }
+
     // Update patch
     int currentPatchRev = 7;
     bool needPatch = [info[@"LCPatchRevision"] intValue] < currentPatchRev;

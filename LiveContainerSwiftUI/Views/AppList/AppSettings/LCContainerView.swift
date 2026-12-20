@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import WebKit
 
 protocol LCContainerViewDelegate {
     func unbindContainer(container: LCContainer)
@@ -94,6 +95,35 @@ struct LCContainerView : View {
                     Text("lc.container.defaultContainerDesc".loc)
                 }
                 
+                Section {
+                    NavigationLink {
+                        LCPrivacyProfileView(container: container) {
+                            saveContainer()
+                        }
+                    } label: {
+                        HStack {
+                            Label("Privacidad y Anti-Detect", systemImage: "shield.lefthalf.filled")
+                            Spacer()
+                            if container.privacyProfile.enabled {
+                                Text("\(container.privacyProfile.devicePreset.displayName) · \(container.privacyProfile.hasActiveProxyEndpoint ? "Proxy" : "Directo")")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("Desactivado")
+                                    .font(.footnote)
+                                    .foregroundStyle(.gray)
+                            }
+                        }
+                    }
+
+                    Toggle("Protección de privacidad", isOn: $container.privacyProfile.enabled)
+                        .onChange(of: container.privacyProfile.enabled) { _ in
+                            saveContainer()
+                        }
+                } header: {
+                    Text("Privacidad")
+                }
+
                 Section {
                     Toggle(isOn: $container.spoofIdentifierForVendor) {
                         Text("lc.container.spoofIdentifierForVendor".loc)
@@ -275,6 +305,9 @@ struct LCContainerView : View {
         do {
             let fm = FileManager.default
             try fm.removeItem(at: container.containerURL)
+            if #available(iOS 17.0, *), let webUUID = UUID(uuidString: container.privacyProfile.webDataStoreUUID) {
+                try? await WKWebsiteDataStore.remove(forIdentifier: webUUID)
+            }
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
@@ -325,6 +358,9 @@ struct LCContainerView : View {
                     continue
                 }
                 try fm.removeItem(at: file)
+            }
+            if #available(iOS 17.0, *), let webUUID = UUID(uuidString: container.privacyProfile.webDataStoreUUID) {
+                try? await WKWebsiteDataStore.remove(forIdentifier: webUUID)
             }
         } catch {
             errorInfo = error.localizedDescription

@@ -126,8 +126,13 @@ const char* hook_dyld_get_image_name(uint32_t image_index) {
 
 void hideLiveContainerImageCallback(const struct mach_header* header, intptr_t vmaddr_slide) {
     Dl_info info;
-    dladdr(header, &info);
-    if(!strncmp(info.dli_fname, lcMainBundlePath, strlen(lcMainBundlePath)) || strstr(info.dli_fname, "/procursus/") != 0) {
+    if (!dladdr(header, &info) || !info.dli_fname) return;
+    if (!strncmp(info.dli_fname, lcMainBundlePath, strlen(lcMainBundlePath)) ||
+        strstr(info.dli_fname, "/procursus/") != 0 ||
+        strstr(info.dli_fname, "TweakLoader") != 0 ||
+        strstr(info.dli_fname, "CydiaSubstrate") != 0 ||
+        strstr(info.dli_fname, "LiveContainerShared") != 0 ||
+        strstr(info.dli_fname, "SideStoreSupport") != 0) {
         char fakePath[PATH_MAX];
         snprintf(fakePath, sizeof(fakePath), "/usr/lib/%p.dylib", header);
         kern_return_t ret = vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, PATH_MAX, false, PROT_READ | PROT_WRITE);

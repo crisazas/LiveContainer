@@ -1,0 +1,512 @@
+//
+//  LCWebViewPrivacyHooks.m
+//  LiveContainerShared
+//
+//  Per-container WKWebView isolation (iOS 17+ WKWebsiteDataStore.dataStoreForIdentifier
+//  & proxyConfigurations) and DocumentStart WKUserScript anti-fingerprint injection.
+//
+
+@import Foundation;
+@import CoreGraphics;
+@import ObjectiveC;
+#include <objc/message.h>
+#import "../utils.h"
+#import "Tweaks.h"
+
+static BOOL gWebKitHooked = NO;
+static const void *kLCScriptInjectedKey = &kLCScriptInjectedKey;
+
+static id (*orig_WKWebsiteDataStore_defaultDataStore)(id, SEL) = NULL;
+static id (*orig_WKWebsiteDataStore_nonPersistentDataStore)(id, SEL) = NULL;
+static id (*orig_WKWebViewConfig_init)(id, SEL) = NULL;
+static void (*orig_WKWebViewConfig_setWebsiteDataStore)(id, SEL, id) = NULL;
+static id (*orig_WKWebView_initWithFrameConfig)(id, SEL, CGRect, id) = NULL;
+static void (*orig_WKWebView_setCustomUserAgent)(id, SEL, id) = NULL;
+
+#pragma mark - Anti-Fingerprint WKUserScript Generator
+
+static NSString *lc_escape_js_string(NSString *str) {
+    if (!str) return @"";
+    NSMutableString *s = [str mutableCopy];
+    [s replaceOccurrencesOfString:@"\\" withString:@"\\\\" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"\"" withString:@"\\\"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"\n" withString:@"\\n" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"\r" withString:@"\\r" options:0 range:NSMakeRange(0, s.length)];
+    return s;
+}
+
+static NSString *lc_build_antifingerprint_js(void) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    NSString *ua = lc_escape_js_string(cfg.effectiveUserAgent);
+    NSString *lang = lc_escape_js_string(cfg.languageCode ?: @"en-US");
+    NSString *baseLang = [lang componentsSeparatedByString:@"-"].firstObject ?: @"en";
+    NSString *tz = lc_escape_js_string(cfg.timezoneIdentifier ?: @"UTC");
+    NSInteger cores = cfg.cpuCount > 0 ? cfg.cpuCount : 6;
+    NSInteger scrW = cfg.screenWidth > 0 ? cfg.screenWidth : 393;
+    NSInteger scrH = cfg.screenHeight > 0 ? cfg.screenHeight : 852;
+    NSInteger scrScale = cfg.screenScale > 0 ? cfg.screenScale : 3;
+    uint32_t seed32 = (uint32_t)(cfg.fingerprintSeed ^ (cfg.fingerprintSeed >> 32));
+    if (seed32 == 0) seed32 = 0x1337C0DE;
+
+    BOOL spoofDevice = cfg.spoofDeviceProfile;
+    BOOL spoofTZ = cfg.spoofLocaleAndTimezone;
+    BOOL blockWebRTC = cfg.blockWebRTCLeak;
+
+    return [NSString stringWithFormat:
+@"(function(){"
+"if(window.__lcPrivApplied)return;"
+"try{Object.defineProperty(window,'__lcPrivApplied',{value:true,enumerable:false,configurable:false});}catch(e){}"
+"var SEED=%u;"
+"function mulberry32(a){return function(){var t=a+=0x6D2B79F5;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296;};}"
+"var origToString=Function.prototype.toString;"
+"var maskedFns=new WeakMap();"
+"function maskFn(fn,name){try{maskedFns.set(fn,'function '+(name||fn.name||'')+'() { [native code] }');}catch(e){}return fn;}"
+"try{var hookedTS=function toString(){if(maskedFns.has(this))return maskedFns.get(this);return origToString.call(this);};maskFn(hookedTS,'toString');Function.prototype.toString=hookedTS;}catch(e){}"
+"function defGetter(obj,prop,val){try{var g=maskFn(function(){return val;},'get '+prop);Object.defineProperty(obj,prop,{get:g,configurable:true});}catch(e){}}"
+"var SPOOF_DEVICE=%@;"
+"var SPOOF_TZ=%@;"
+"var BLOCK_WEBRTC=%@;"
+"if(SPOOF_DEVICE){"
+"  var ua=\"%@\";"
+"  var appVer=ua.replace(/^Mozilla\\//,'');"
+"  var np=Object.getPrototypeOf(navigator)||navigator;"
+"  defGetter(np,'userAgent',ua);"
+"  defGetter(np,'appVersion',appVer);"
+"  defGetter(np,'platform','iPhone');"
+"  defGetter(np,'vendor','Apple Computer, Inc.');"
+"  defGetter(np,'hardwareConcurrency',%ld);"
+"  defGetter(np,'maxTouchPoints',5);"
+"  defGetter(np,'webdriver',false);"
+"  defGetter(np,'doNotTrack','1');"
+"  var sp=Object.getPrototypeOf(screen)||screen;"
+"  defGetter(sp,'width',%ld);"
+"  defGetter(sp,'height',%ld);"
+"  defGetter(sp,'availWidth',%ld);"
+"  defGetter(sp,'availHeight',%ld);"
+"  defGetter(sp,'colorDepth',24);"
+"  defGetter(sp,'pixelDepth',24);"
+"  defGetter(window,'devicePixelRatio',%ld);"
+"}"
+"if(SPOOF_TZ){"
+"  var lang=\"%@\";"
+"  var langs=Object.freeze([lang,\"%@\"]);"
+"  var np2=Object.getPrototypeOf(navigator)||navigator;"
+"  defGetter(np2,'language',lang);"
+"  defGetter(np2,'languages',langs);"
+"  var targetTZ=\"%@\";"
+"  try{"
+"    var OrigDTF=Intl.DateTimeFormat;"
+"    var origResolved=OrigDTF.prototype.resolvedOptions;"
+"    var PatchedDTF=function DateTimeFormat(locales,options){"
+"      var opts=options?Object.assign({},options):{};"
+"      if(!opts.timeZone)opts.timeZone=targetTZ;"
+"      return new OrigDTF(locales||lang,opts);"
+"    };"
+"    PatchedDTF.prototype=OrigDTF.prototype;"
+"    PatchedDTF.supportedLocalesOf=OrigDTF.supportedLocalesOf;"
+"    maskFn(PatchedDTF,'DateTimeFormat');"
+"    Intl.DateTimeFormat=PatchedDTF;"
+"    var patchedResolved=maskFn(function resolvedOptions(){"
+"      var r=origResolved.call(this);"
+"      if(!r.timeZone)r.timeZone=targetTZ;"
+"      return r;"
+"    },'resolvedOptions');"
+"    OrigDTF.prototype.resolvedOptions=patchedResolved;"
+"    var origGetTZOffset=Date.prototype.getTimezoneOffset;"
+"    var calcOffset=function(d){"
+"      try{"
+"        var fmt=new OrigDTF('en-US',{timeZone:targetTZ,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});"
+"        var parts=fmt.formatToParts(d);"
+"        var m={};for(var i=0;i<parts.length;i++)m[parts[i].type]=parts[i].value;"
+"        var asUTC=Date.UTC(+m.year,+m.month-1,+m.day,+m.hour,+m.minute,+m.second);"
+"        return Math.round((d.getTime()-asUTC)/60000);"
+"      }catch(e){return origGetTZOffset.call(d);}"
+"    };"
+"    Date.prototype.getTimezoneOffset=maskFn(function getTimezoneOffset(){return calcOffset(this);},'getTimezoneOffset');"
+"    var fmtDateParts=function(d){"
+"      var f=new OrigDTF('en-US',{timeZone:targetTZ,weekday:'short',month:'short',day:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZoneName:'short'});"
+"      var m={};var ps=f.formatToParts(d);for(var i=0;i<ps.length;i++)m[ps[i].type]=ps[i].value;"
+"      var off=calcOffset(d);var sign=off<=0?'+':'-';var abs=Math.abs(off);"
+"      var hh=String(Math.floor(abs/60)).padStart(2,'0');var mm=String(abs%60).padStart(2,'0');"
+"      m.gmt='GMT'+sign+hh+mm;return m;"
+"    };"
+"    Date.prototype.toString=maskFn(function toString(){"
+"      if(isNaN(this.getTime()))return 'Invalid Date';"
+"      try{var m=fmtDateParts(this);return m.weekday+' '+m.month+' '+m.day+' '+m.year+' '+m.hour+':'+m.minute+':'+m.second+' '+m.gmt+' ('+(m.timeZoneName||targetTZ)+')';}catch(e){return '';}"
+"    },'toString');"
+"    Date.prototype.toTimeString=maskFn(function toTimeString(){"
+"      if(isNaN(this.getTime()))return 'Invalid Date';"
+"      try{var m=fmtDateParts(this);return m.hour+':'+m.minute+':'+m.second+' '+m.gmt+' ('+(m.timeZoneName||targetTZ)+')';}catch(e){return '';}"
+"    },'toTimeString');"
+"    Date.prototype.toDateString=maskFn(function toDateString(){"
+"      if(isNaN(this.getTime()))return 'Invalid Date';"
+"      try{var m=fmtDateParts(this);return m.weekday+' '+m.month+' '+m.day+' '+m.year;}catch(e){return '';}"
+"    },'toDateString');"
+"    var origTLS=Date.prototype.toLocaleString;"
+"    Date.prototype.toLocaleString=maskFn(function toLocaleString(loc,opts){var o=opts?Object.assign({},opts):{};if(!o.timeZone)o.timeZone=targetTZ;return origTLS.call(this,loc||lang,o);},'toLocaleString');"
+"    var origTLDS=Date.prototype.toLocaleDateString;"
+"    Date.prototype.toLocaleDateString=maskFn(function toLocaleDateString(loc,opts){var o=opts?Object.assign({},opts):{};if(!o.timeZone)o.timeZone=targetTZ;return origTLDS.call(this,loc||lang,o);},'toLocaleDateString');"
+"    var origTLTS=Date.prototype.toLocaleTimeString;"
+"    Date.prototype.toLocaleTimeString=maskFn(function toLocaleTimeString(loc,opts){var o=opts?Object.assign({},opts):{};if(!o.timeZone)o.timeZone=targetTZ;return origTLTS.call(this,loc||lang,o);},'toLocaleTimeString');"
+"  }catch(e){}"
+"}"
+// Deterministic subtle Canvas 2D noise (offscreen clone: never mutates visible canvas, stable across repeated calls)
+"try{"
+"  var origGID=CanvasRenderingContext2D.prototype.getImageData;"
+"  var applyImgNoise=function(img,w,h){"
+"    try{var d=img.data;var rng=mulberry32(SEED^(w*31+h*17));var step=Math.max(4,Math.floor(d.length/64)*4);"
+"    for(var i=0;i<d.length;i+=step){if(d[i+3]>0){d[i]=(d[i]+(rng()>0.5?1:-1))&255;}}}catch(e){}"
+"  };"
+"  var cloneNoisedCanvas=function(src){"
+"    try{"
+"      if(!src||src.width<=0||src.height<=0||src.width*src.height>2097152||!document||!document.createElement)return null;"
+"      var dup=document.createElement('canvas');dup.width=src.width;dup.height=src.height;"
+"      var ctx=dup.getContext('2d');if(!ctx)return null;"
+"      ctx.drawImage(src,0,0);"
+"      var img=origGID.call(ctx,0,0,dup.width,dup.height);"
+"      applyImgNoise(img,dup.width,dup.height);"
+"      ctx.putImageData(img,0,0);"
+"      return dup;"
+"    }catch(e){return null;}"
+"  };"
+"  CanvasRenderingContext2D.prototype.getImageData=maskFn(function getImageData(sx,sy,sw,sh){"
+"    var img=origGID.call(this,sx,sy,sw,sh);"
+"    applyImgNoise(img,sw,sh);"
+"    return img;"
+"  },'getImageData');"
+"  var origToDataURL=HTMLCanvasElement.prototype.toDataURL;"
+"  HTMLCanvasElement.prototype.toDataURL=maskFn(function toDataURL(){"
+"    var dup=cloneNoisedCanvas(this);"
+"    return origToDataURL.apply(dup||this,arguments);"
+"  },'toDataURL');"
+"  var origToBlob=HTMLCanvasElement.prototype.toBlob;"
+"  if(origToBlob){HTMLCanvasElement.prototype.toBlob=maskFn(function toBlob(){"
+"    var dup=cloneNoisedCanvas(this);"
+"    return origToBlob.apply(dup||this,arguments);"
+"  },'toBlob');}"
+"}catch(e){}"
+// WebGL vendor/renderer & readPixels noise
+"try{"
+"  var patchWebGL=function(proto){"
+"    if(!proto)return;"
+"    var origGP=proto.getParameter;"
+"    if(origGP){proto.getParameter=maskFn(function getParameter(p){"
+"      if(p===37445)return 'Apple Inc.';"
+"      if(p===37446)return 'Apple GPU';"
+"      return origGP.call(this,p);"
+"    },'getParameter');}"
+"    var origRP=proto.readPixels;"
+"    if(origRP){proto.readPixels=maskFn(function readPixels(x,y,w,h,fmt,type,pixels){"
+"      var r=origRP.apply(this,arguments);"
+"      try{if(pixels&&pixels.length>=4){var rng=mulberry32(SEED^(w*13+h*7));pixels[0]=(pixels[0]+(rng()>0.5?1:-1))&255;}}catch(e){}"
+"      return r;"
+"    },'readPixels');}"
+"  };"
+"  if(window.WebGLRenderingContext)patchWebGL(WebGLRenderingContext.prototype);"
+"  if(window.WebGL2RenderingContext)patchWebGL(WebGL2RenderingContext.prototype);"
+"}catch(e){}"
+// AudioBuffer subtle deterministic noise
+"try{"
+"  if(window.AudioBuffer&&AudioBuffer.prototype.getChannelData){"
+"    var origGCD=AudioBuffer.prototype.getChannelData;"
+"    AudioBuffer.prototype.getChannelData=maskFn(function getChannelData(ch){"
+"      var arr=origGCD.call(this,ch);"
+"      try{if(arr&&arr.length>0&&!arr.__lcNoised){"
+"        var rng=mulberry32(SEED^(ch+1)*997);"
+"        var stride=Math.max(1,Math.floor(arr.length/32));"
+"        for(var i=0;i<arr.length;i+=stride){arr[i]+=((rng()-0.5)*1e-7);}"
+"        Object.defineProperty(arr,'__lcNoised',{value:true,enumerable:false});"
+"      }}catch(e){}"
+"      return arr;"
+"    },'getChannelData');"
+"  }"
+"}catch(e){}"
+// WebRTC local IP leak protection
+"if(BLOCK_WEBRTC){"
+"  try{"
+"    var wrapRTC=function(OrigRTC){"
+"      if(!OrigRTC)return OrigRTC;"
+"      var Wrapped=function RTCPeerConnection(cfg,cons){"
+"        var c=cfg?Object.assign({},cfg):{};"
+"        c.iceTransportPolicy='relay';"
+"        var pc=new OrigRTC(c,cons);"
+"        var origAddEL=pc.addEventListener.bind(pc);"
+"        pc.addEventListener=function(type,listener,opts){"
+"          if(type==='icecandidate'&&typeof listener==='function'){"
+"            return origAddEL(type,function(ev){"
+"              if(ev&&ev.candidate&&ev.candidate.candidate&&ev.candidate.candidate.indexOf('typ relay')===-1)return;"
+"              listener.call(this,ev);"
+"            },opts);"
+"          }"
+"          return origAddEL(type,listener,opts);"
+"        };"
+"        var origOnIceDesc=Object.getOwnPropertyDescriptor(OrigRTC.prototype,'onicecandidate');"
+"        if(origOnIceDesc&&origOnIceDesc.set){"
+"          var userHandler=null;"
+"          Object.defineProperty(pc,'onicecandidate',{"
+"            get:function(){return userHandler;},"
+"            set:function(fn){"
+"              userHandler=fn;"
+"              origOnIceDesc.set.call(pc,typeof fn==='function'?function(ev){"
+"                if(ev&&ev.candidate&&ev.candidate.candidate&&ev.candidate.candidate.indexOf('typ relay')===-1)return;"
+"                fn.call(this,ev);"
+"              }:fn);"
+"            },configurable:true"
+"          });"
+"        }"
+"        return pc;"
+"      };"
+"      Wrapped.prototype=OrigRTC.prototype;"
+"      maskFn(Wrapped,'RTCPeerConnection');"
+"      return Wrapped;"
+"    };"
+"    if(window.RTCPeerConnection)window.RTCPeerConnection=wrapRTC(window.RTCPeerConnection);"
+"    if(window.webkitRTCPeerConnection)window.webkitRTCPeerConnection=wrapRTC(window.webkitRTCPeerConnection);"
+"  }catch(e){}"
+"}"
+"})();",
+            seed32,
+            spoofDevice ? @"true" : @"false",
+            spoofTZ ? @"true" : @"false",
+            blockWebRTC ? @"true" : @"false",
+            ua,
+            (long)cores,
+            (long)scrW, (long)scrH, (long)scrW, (long)scrH, (long)scrScale,
+            lang, baseLang, tz];
+}
+
+#pragma mark - WebKit Helper Operations (dynamic ObjC calls, zero hard link)
+
+static void lc_apply_proxy_to_datastore(id dataStore) {
+    if (!dataStore) return;
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!cfg.hasActiveProxyEndpoint) return;
+
+    if (@available(iOS 17.0, *)) {
+        SEL setProxySel = NSSelectorFromString(@"setProxyConfigurations:");
+        if ([dataStore respondsToSelector:setProxySel]) {
+            id nwProxy = LCCreateNWProxyConfigIfAvailable();
+            if (nwProxy) {
+                ((void (*)(id, SEL, id))objc_msgSend)(dataStore, setProxySel, @[nwProxy]);
+            }
+        }
+    }
+}
+
+static id lc_get_container_datastore(Class dsClass) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    id store = nil;
+    if (@available(iOS 17.0, *)) {
+        if (cfg.isolateWebDataStore && cfg.webDataStoreUUID.length > 0) {
+            SEL forIdSel = NSSelectorFromString(@"dataStoreForIdentifier:");
+            if ([dsClass respondsToSelector:forIdSel]) {
+                NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:cfg.webDataStoreUUID];
+                if (uuid) {
+                    store = ((id (*)(id, SEL, id))objc_msgSend)(dsClass, forIdSel, uuid);
+                }
+            }
+        }
+    }
+    if (!store && orig_WKWebsiteDataStore_defaultDataStore) {
+        store = orig_WKWebsiteDataStore_defaultDataStore(dsClass, NSSelectorFromString(@"defaultDataStore"));
+    }
+    if (store) {
+        lc_apply_proxy_to_datastore(store);
+    }
+    return store;
+}
+
+static void lc_inject_user_script_into_config(id config) {
+    if (!config) return;
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!cfg.enabled || !cfg.antiFingerprintWebView) return;
+
+    SEL uccSel = NSSelectorFromString(@"userContentController");
+    if (![config respondsToSelector:uccSel]) return;
+    id ucc = ((id (*)(id, SEL))objc_msgSend)(config, uccSel);
+    if (!ucc) {
+        Class uccClass = objc_getClass("WKUserContentController");
+        if (uccClass) {
+            ucc = [[uccClass alloc] init];
+            SEL setUccSel = NSSelectorFromString(@"setUserContentController:");
+            if ([config respondsToSelector:setUccSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(config, setUccSel, ucc);
+            }
+        }
+    }
+    if (!ucc) return;
+
+    if ([objc_getAssociatedObject(ucc, kLCScriptInjectedKey) boolValue]) {
+        return;
+    }
+
+    Class scriptClass = objc_getClass("WKUserScript");
+    if (!scriptClass) return;
+
+    NSString *js = lc_build_antifingerprint_js();
+    // WKUserScriptInjectionTimeAtDocumentStart = 0, forMainFrameOnly = NO
+    id allocScript = ((id (*)(id, SEL))objc_msgSend)(scriptClass, @selector(alloc));
+    SEL initSel = NSSelectorFromString(@"initWithSource:injectionTime:forMainFrameOnly:");
+    id userScript = ((id (*)(id, SEL, id, NSInteger, BOOL))objc_msgSend)(allocScript, initSel, js, 0, NO);
+    if (userScript) {
+        SEL addSel = NSSelectorFromString(@"addUserScript:");
+        if ([ucc respondsToSelector:addSel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, userScript);
+            objc_setAssociatedObject(ucc, kLCScriptInjectedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+#pragma mark - Hook Implementations
+
+static id hook_WKWebsiteDataStore_defaultDataStore(id self, SEL _cmd) {
+    (void)_cmd;
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (cfg.enabled && (cfg.isolateWebDataStore || cfg.hasActiveProxyEndpoint)) {
+        return lc_get_container_datastore((Class)self);
+    }
+    return orig_WKWebsiteDataStore_defaultDataStore ? orig_WKWebsiteDataStore_defaultDataStore(self, _cmd) : nil;
+}
+
+static id hook_WKWebsiteDataStore_nonPersistentDataStore(id self, SEL _cmd) {
+    id store = orig_WKWebsiteDataStore_nonPersistentDataStore ? orig_WKWebsiteDataStore_nonPersistentDataStore(self, _cmd) : nil;
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (store && cfg.enabled && cfg.hasActiveProxyEndpoint) {
+        lc_apply_proxy_to_datastore(store);
+    }
+    return store;
+}
+
+static NSString *lc_rewrite_user_agent(NSString *ua) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!cfg.enabled || !cfg.spoofDeviceProfile) return ua;
+    if (ua.length == 0) return cfg.effectiveUserAgent;
+    NSString *osUnderscore = [cfg.systemVersion stringByReplacingOccurrencesOfString:@"." withString:@"_"];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"CPU iPhone OS [0-9_]+" options:0 error:nil];
+    if (re) {
+        return [re stringByReplacingMatchesInString:ua
+                                            options:0
+                                              range:NSMakeRange(0, ua.length)
+                                       withTemplate:[NSString stringWithFormat:@"CPU iPhone OS %@", osUnderscore]];
+    }
+    return ua;
+}
+
+static void hook_WKWebView_setCustomUserAgent(id self, SEL _cmd, id ua) {
+    id rewritten = [ua isKindOfClass:NSString.class] ? lc_rewrite_user_agent((NSString *)ua) : ua;
+    if (orig_WKWebView_setCustomUserAgent) {
+        orig_WKWebView_setCustomUserAgent(self, _cmd, rewritten);
+    }
+}
+
+static id hook_WKWebViewConfig_init(id self, SEL _cmd) {
+    id cfgObj = orig_WKWebViewConfig_init ? orig_WKWebViewConfig_init(self, _cmd) : nil;
+    if (cfgObj) {
+        LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+        if (cfg.enabled) {
+            Class dsClass = objc_getClass("WKWebsiteDataStore");
+            if (dsClass && (cfg.isolateWebDataStore || cfg.hasActiveProxyEndpoint)) {
+                id ds = lc_get_container_datastore(dsClass);
+                if (ds && orig_WKWebViewConfig_setWebsiteDataStore) {
+                    orig_WKWebViewConfig_setWebsiteDataStore(cfgObj, NSSelectorFromString(@"setWebsiteDataStore:"), ds);
+                }
+            }
+            if (cfg.antiFingerprintWebView) {
+                lc_inject_user_script_into_config(cfgObj);
+            }
+        }
+    }
+    return cfgObj;
+}
+
+static void hook_WKWebViewConfig_setWebsiteDataStore(id self, SEL _cmd, id dataStore) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (cfg.enabled && dataStore) {
+        // Ensure proxy is applied even if app swaps in a nonPersistentDataStore (Incognito)
+        lc_apply_proxy_to_datastore(dataStore);
+    }
+    if (orig_WKWebViewConfig_setWebsiteDataStore) {
+        orig_WKWebViewConfig_setWebsiteDataStore(self, _cmd, dataStore);
+    }
+}
+
+static id hook_WKWebView_initWithFrameConfig(id self, SEL _cmd, CGRect frame, id configuration) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (cfg.enabled && configuration) {
+        if (cfg.antiFingerprintWebView) {
+            lc_inject_user_script_into_config(configuration);
+        }
+        SEL dsSel = NSSelectorFromString(@"websiteDataStore");
+        if ([configuration respondsToSelector:dsSel]) {
+            id ds = ((id (*)(id, SEL))objc_msgSend)(configuration, dsSel);
+            lc_apply_proxy_to_datastore(ds);
+        }
+    }
+    id webView = orig_WKWebView_initWithFrameConfig ? orig_WKWebView_initWithFrameConfig(self, _cmd, frame, configuration) : nil;
+    if (webView && cfg.enabled && cfg.spoofDeviceProfile) {
+        SEL getUASel = NSSelectorFromString(@"customUserAgent");
+        SEL setUASel = NSSelectorFromString(@"setCustomUserAgent:");
+        if ([webView respondsToSelector:getUASel] && [webView respondsToSelector:setUASel]) {
+            NSString *existingUA = ((id (*)(id, SEL))objc_msgSend)(webView, getUASel);
+            if (existingUA.length == 0) {
+                ((void (*)(id, SEL, id))objc_msgSend)(webView, setUASel, cfg.effectiveUserAgent);
+            }
+        }
+    }
+    return webView;
+}
+
+#pragma mark - Initialization
+
+void LCWebViewPrivacyApplyLateClassHooks(void) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!cfg.enabled) return;
+    if (gWebKitHooked) return;
+
+    Class dsClass = objc_getClass("WKWebsiteDataStore");
+    Class cfgClass = objc_getClass("WKWebViewConfiguration");
+    Class wvClass = objc_getClass("WKWebView");
+    if (!dsClass || !cfgClass || !wvClass) return;
+
+    gWebKitHooked = YES;
+
+    Method mDefaultDS = class_getClassMethod(dsClass, NSSelectorFromString(@"defaultDataStore"));
+    if (mDefaultDS) {
+        orig_WKWebsiteDataStore_defaultDataStore = (id (*)(id, SEL))method_getImplementation(mDefaultDS);
+        method_setImplementation(mDefaultDS, (IMP)hook_WKWebsiteDataStore_defaultDataStore);
+    }
+
+    Method mNonPersistDS = class_getClassMethod(dsClass, NSSelectorFromString(@"nonPersistentDataStore"));
+    if (mNonPersistDS) {
+        orig_WKWebsiteDataStore_nonPersistentDataStore = (id (*)(id, SEL))method_getImplementation(mNonPersistDS);
+        method_setImplementation(mNonPersistDS, (IMP)hook_WKWebsiteDataStore_nonPersistentDataStore);
+    }
+
+    Method mCfgInit = class_getInstanceMethod(cfgClass, @selector(init));
+    if (mCfgInit) {
+        orig_WKWebViewConfig_init = (id (*)(id, SEL))method_getImplementation(mCfgInit);
+        method_setImplementation(mCfgInit, (IMP)hook_WKWebViewConfig_init);
+    }
+
+    Method mSetDS = class_getInstanceMethod(cfgClass, NSSelectorFromString(@"setWebsiteDataStore:"));
+    if (mSetDS) {
+        orig_WKWebViewConfig_setWebsiteDataStore = (void (*)(id, SEL, id))method_getImplementation(mSetDS);
+        method_setImplementation(mSetDS, (IMP)hook_WKWebViewConfig_setWebsiteDataStore);
+    }
+
+    Method mWVInit = class_getInstanceMethod(wvClass, NSSelectorFromString(@"initWithFrame:configuration:"));
+    if (mWVInit) {
+        orig_WKWebView_initWithFrameConfig = (id (*)(id, SEL, CGRect, id))method_getImplementation(mWVInit);
+        method_setImplementation(mWVInit, (IMP)hook_WKWebView_initWithFrameConfig);
+    }
+
+    Method mSetUA = class_getInstanceMethod(wvClass, NSSelectorFromString(@"setCustomUserAgent:"));
+    if (mSetUA) {
+        orig_WKWebView_setCustomUserAgent = (void (*)(id, SEL, id))method_getImplementation(mSetUA);
+        method_setImplementation(mSetUA, (IMP)hook_WKWebView_setCustomUserAgent);
+    }
+}
+
+void LCWebViewPrivacyHooksInit(void) {
+    LCWebViewPrivacyApplyLateClassHooks();
+}

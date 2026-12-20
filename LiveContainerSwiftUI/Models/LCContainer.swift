@@ -26,6 +26,7 @@ class LCContainer : ObservableObject, Hashable {
             }
         }
     }
+    @Published var privacyProfile : LCPrivacyProfile
     public var spoofedIdentifier: String?
     private var infoDict : [String:Any]?
     public var containerURL : URL {
@@ -66,24 +67,30 @@ class LCContainer : ObservableObject, Hashable {
         }
     }
     
-    init(folderName: String, name: String, isShared : Bool, isolateAppGroup: Bool = false, spoofIdentifierForVendor: Bool = false, bookmarkData: Data? = nil, resolvedContainerURL: URL? = nil) {
+    init(folderName: String, name: String, isShared : Bool, isolateAppGroup: Bool = true, spoofIdentifierForVendor: Bool = true, bookmarkData: Data? = nil, resolvedContainerURL: URL? = nil, privacyProfile: LCPrivacyProfile? = nil) {
         self.folderName = folderName
         self.name = name
         self.isShared = isShared
         self.isolateAppGroup = isolateAppGroup
         self.spoofIdentifierForVendor = spoofIdentifierForVendor
+        self.privacyProfile = privacyProfile ?? LCPrivacyProfile.defaultProfile(forFolderName: folderName)
+        if spoofIdentifierForVendor {
+            let seed = LCPrivacyProfile.deterministicHash(folderName.isEmpty ? UUID().uuidString : folderName)
+            self.spoofedIdentifier = LCPrivacyProfile.deterministicUUID(seed: seed, salt: 0x1DF0)
+        }
         self.storageBookMark = bookmarkData
         self.resolvedContainerURL = resolvedContainerURL
     }
     
     convenience init(infoDict : [String : Any], isShared : Bool) {
         let bookmarkData : Data? = infoDict["bookmarkData"] as? Data
+        let folderName = infoDict["folderName"] as? String ?? "ERROR"
         
-        self.init(folderName: infoDict["folderName"] as? String ?? "ERROR",
+        self.init(folderName: folderName,
                   name: infoDict["name"] as? String ?? "ERROR",
                   isShared: isShared,
-                  isolateAppGroup: false,
-                  spoofIdentifierForVendor: false,
+                  isolateAppGroup: true,
+                  spoofIdentifierForVendor: true,
                   bookmarkData: bookmarkData,
                   resolvedContainerURL: nil
         )
@@ -111,9 +118,12 @@ class LCContainer : ObservableObject, Hashable {
             
             let plistInfo = try PropertyListSerialization.propertyList(from: Data(contentsOf: infoDictUrl), format: nil)
             if let plistInfo = plistInfo as? [String : Any] {
-                isolateAppGroup = plistInfo["isolateAppGroup"] as? Bool ?? false
-                spoofIdentifierForVendor = plistInfo["spoofIdentifierForVendor"] as? Bool ?? false
-                spoofedIdentifier = plistInfo["spoofedIdentifierForVendor"] as? String
+                isolateAppGroup = plistInfo["isolateAppGroup"] as? Bool ?? true
+                spoofIdentifierForVendor = plistInfo["spoofIdentifierForVendor"] as? Bool ?? true
+                if let savedIdfv = plistInfo["spoofedIdentifierForVendor"] as? String, !savedIdfv.isEmpty {
+                    spoofedIdentifier = savedIdfv
+                }
+                privacyProfile = LCPrivacyProfile(dict: plistInfo["privacyProfile"] as? [String: Any], folderName: folderName)
             }
         } catch {
             
@@ -137,7 +147,8 @@ class LCContainer : ObservableObject, Hashable {
             "name" : name,
             "keychainGroupId" : keychainGroupId,
             "isolateAppGroup" : isolateAppGroup,
-            "spoofIdentifierForVendor": spoofIdentifierForVendor
+            "spoofIdentifierForVendor": spoofIdentifierForVendor,
+            "privacyProfile": privacyProfile.toDict()
         ]
         if let spoofedIdentifier {
             infoDict!["spoofedIdentifierForVendor"] = spoofedIdentifier
@@ -158,6 +169,9 @@ class LCContainer : ObservableObject, Hashable {
     
     func reloadInfoPlist() {
         infoDict = NSDictionary(contentsOf: infoDictUrl) as? [String : Any]
+        if let infoDict {
+            privacyProfile = LCPrivacyProfile(dict: infoDict["privacyProfile"] as? [String: Any], folderName: folderName)
+        }
     }
 
     func loadName() {
@@ -166,9 +180,12 @@ class LCContainer : ObservableObject, Hashable {
             return
         }
         name = infoDict["name"] as? String ?? "ERROR"
-        isolateAppGroup = infoDict["isolateAppGroup"] as? Bool ?? false
-        spoofIdentifierForVendor = infoDict["spoofIdentifierForVendor"] as? Bool ?? false
-        spoofedIdentifier = infoDict["spoofedIdentifierForVendor"] as? String
+        isolateAppGroup = infoDict["isolateAppGroup"] as? Bool ?? true
+        spoofIdentifierForVendor = infoDict["spoofIdentifierForVendor"] as? Bool ?? true
+        if let savedIdfv = infoDict["spoofedIdentifierForVendor"] as? String, !savedIdfv.isEmpty {
+            spoofedIdentifier = savedIdfv
+        }
+        privacyProfile = LCPrivacyProfile(dict: infoDict["privacyProfile"] as? [String: Any], folderName: folderName)
     }
     
     static func == (lhs: LCContainer, rhs: LCContainer) -> Bool {
@@ -184,7 +201,8 @@ extension LCAppInfo {
     var containers : [LCContainer] {
         get {
             if self is BuiltInSideStoreAppInfo {
-                let container = LCContainer(folderName: "", name: "SideStore", isShared: false)
+                let container = LCContainer(folderName: "", name: "SideStore", isShared: false, isolateAppGroup: false, spoofIdentifierForVendor: false)
+                container.privacyProfile.enabled = false
                 container.resolvedContainerURL = LCPath.docPath.appendingPathComponent("SideStore")
                 return [container]
             }

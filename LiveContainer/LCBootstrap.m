@@ -590,6 +590,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         method_setImplementation(class_getInstanceMethod(swiftNSProcessInfo, selector), class_getMethodImplementation(NSProcessInfo.class, selector));
     }
     
+    // Initialize per-container Privacy & Anti-Detect profile (skip for built-in SideStore)
+    if (!isSideStore) {
+        LCPrivacyConfigInit(dataUUID, guestContainerInfo);
+    }
+
     // hook NSUserDefault before running libraries' initializers
     NUDGuestHooksInit();
     if ([guestAppInfo[@"helperProcessesSupport"] boolValue]) {
@@ -606,10 +611,25 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     // ignore setting handler from guest app
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, NSSetUncaughtExceptionHandler, hook_do_nothing, nil);
     
+    LCPrivacyRuntimeConfig *privacyCfg = [LCPrivacyRuntimeConfig shared];
+    BOOL effectiveHideLC = [guestAppInfo[@"hideLiveContainer"] boolValue] ||
+        (!isSideStore && privacyCfg.enabled && privacyCfg.stealthHideLiveContainer);
     BOOL hookDlopen = !isSideStore && !isSharedBundle && LCSharedUtils.certificatePassword && isLiveProcess;
-    DyldHooksInit([guestAppInfo[@"hideLiveContainer"] boolValue], hookDlopen, [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue]);
+    DyldHooksInit(effectiveHideLC, hookDlopen, [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue]);
     
-    if([guestContainerInfo[@"spoofIdentifierForVendor"] boolValue]) {
+    if (!isSideStore && privacyCfg.enabled) {
+        if (privacyCfg.spoofIDFV && privacyCfg.spoofedIDFV.length > 0) {
+            NSUUID *idForVendorUUID = [[NSUUID alloc] initWithUUIDString:privacyCfg.spoofedIDFV];
+            if (idForVendorUUID) {
+                IDFVHookInit(idForVendorUUID);
+            }
+        }
+        LCDeviceSpoofHooksInit();
+        LCPrivacyFirewallHooksInit();
+        LCNetworkProxyHooksInit();
+        LCWebViewPrivacyHooksInit();
+        LCStealthHooksInit(bundlePath, newHomePath);
+    } else if([guestContainerInfo[@"spoofIdentifierForVendor"] boolValue]) {
         NSString* idForVendorStr = guestContainerInfo[@"spoofedIdentifierForVendor"];
         if([idForVendorStr isKindOfClass:NSString.class]) {
             NSUUID* idForVendorUUID = [[NSUUID UUID] initWithUUIDString:idForVendorStr];
@@ -682,11 +702,17 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     if([guestAppInfo[@"dontInjectTweakLoader"] boolValue] && ![guestAppInfo[@"dontLoadTweakLoader"] boolValue]) {
         tweakLoaderLoaded = true;
-        if([guestAppInfo[@"hideLiveContainer"] boolValue]) {
+        if(effectiveHideLC) {
             dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/TweakLoader.dylib"].UTF8String, RTLD_LAZY|RTLD_GLOBAL);
         } else {
             dlopen("@loader_path/../TweakLoader.dylib", RTLD_LAZY|RTLD_GLOBAL);
         }
+    }
+
+    // Apply late ObjC class hooks for frameworks loaded along with the guest executable
+    // (WebKit, CoreLocation, AdSupport, AppTrackingTransparency, Contacts, Photos, EventKit, etc.)
+    if (!isSideStore && privacyCfg.enabled) {
+        LCPrivacyApplyAllLateClassHooks();
     }
     
     if(isSideStore) {

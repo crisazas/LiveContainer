@@ -42,7 +42,14 @@ OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
 OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    if (containerId.length > 0) {
+        queryCopy[@"alis"] = containerId;
+    }
     OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
+    if (status == errSecParam && containerId.length > 0) {
+        [queryCopy removeObjectForKey:@"alis"];
+        status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
+    }
     if(status == errSecParam) {
         // if this search don't support kSecAttrAccessGroup, we just use the original search
         return orig_SecItemCopyMatching(query, result);
@@ -54,11 +61,18 @@ OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
 OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    if (containerId.length > 0) {
+        queryCopy[@"alis"] = containerId;
+    }
     
     NSMutableDictionary *attrCopy = ((__bridge NSDictionary *)attributesToUpdate).mutableCopy;
     attrCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
 
     OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
+    if (status == errSecParam && containerId.length > 0) {
+        [queryCopy removeObjectForKey:@"alis"];
+        status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
+    }
 
     if(status == errSecParam) {
         return orig_SecItemUpdate(query, attributesToUpdate);
@@ -70,7 +84,14 @@ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUp
 OSStatus new_SecItemDelete(CFDictionaryRef query){
     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    if (containerId.length > 0) {
+        queryCopy[@"alis"] = containerId;
+    }
     OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
+    if (status == errSecParam && containerId.length > 0) {
+        [queryCopy removeObjectForKey:@"alis"];
+        status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
+    }
     if(status == errSecParam) {
         return orig_SecItemDelete(query);
     }
