@@ -65,7 +65,36 @@ static char gGuestPrognameBuf[256] = {0};
 static int (*orig_proc_pidpath)(int pid, void *buffer, uint32_t buffersize) = NULL;
 static int (*orig_proc_name)(int pid, void *buffer, uint32_t buffersize) = NULL;
 static const char *(*orig_getprogname)(void) = getprogname;
+static char *(*orig_getenv)(const char *name) = getenv;
 static int (*orig_dladdr)(const void *addr, Dl_info *info) = dladdr;
+
+static bool lc_is_hidden_env_key(const char *name) {
+    if (!name) return false;
+    return strncmp(name, "LC_", 3) == 0 ||
+           strncmp(name, "LP_", 3) == 0 ||
+           strcmp(name, "DYLD_INSERT_LIBRARIES") == 0 ||
+           strcmp(name, "DYLD_FRAMEWORK_PATH") == 0 ||
+           strcmp(name, "DYLD_LIBRARY_PATH") == 0;
+}
+
+static char *hook_getenv(const char *name) {
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (cfg.enabled && cfg.stealthProcessAndPaths && lc_is_hidden_env_key(name)) {
+        // Allow LiveContainer's own helper dylibs (TweakLoader, SideStoreSupport) to read LC_* vars
+        void *caller = __builtin_return_address(0);
+        Dl_info ci;
+        if (orig_dladdr && orig_dladdr(caller, &ci) != 0 && ci.dli_fname) {
+            if (strstr(ci.dli_fname, "TweakLoader") != NULL ||
+                strstr(ci.dli_fname, "SideStoreSupport") != NULL ||
+                strstr(ci.dli_fname, "LiveContainer") != NULL ||
+                strstr(ci.dli_fname, "LiveProcess") != NULL) {
+                return orig_getenv ? orig_getenv(name) : NULL;
+            }
+        }
+        return NULL;
+    }
+    return orig_getenv ? orig_getenv(name) : NULL;
+}
 
 static int hook_proc_pidpath(int pid, void *buffer, uint32_t buffersize) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
@@ -292,11 +321,27 @@ static void lc_load_guest_entitlements(NSString *guestBundlePath) {
     gGuestTeamId = teamId;
 
     if (gGuestBundleId.length > 0) {
-        if (!parsed[@"application-identifier"]) {
+        NSString *existingAppId = [parsed[@"application-identifier"] isKindOfClass:NSString.class]
+            ? parsed[@"application-identifier"] : nil;
+        if (existingAppId.length == 0 || [existingAppId.lowercaseString containsString:@"livecontainer"]) {
             parsed[@"application-identifier"] = [NSString stringWithFormat:@"%@.%@", teamId, gGuestBundleId];
         }
         if (!parsed[@"com.apple.developer.team-identifier"]) {
             parsed[@"com.apple.developer.team-identifier"] = teamId;
+        }
+    }
+    // Scrub any host LiveContainer identifiers from array entitlements
+    for (NSString *arrKey in @[@"keychain-access-groups", @"com.apple.security.application-groups"]) {
+        if ([parsed[arrKey] isKindOfClass:NSArray.class]) {
+            NSMutableArray *filtered = [NSMutableArray array];
+            for (id item in (NSArray *)parsed[arrKey]) {
+                if ([item isKindOfClass:NSString.class] &&
+                    [[(NSString *)item lowercaseString] containsString:@"livecontainer"]) {
+                    continue;
+                }
+                [filtered addObject:item];
+            }
+            parsed[arrKey] = filtered;
         }
     }
     parsed[@"get-task-allow"] = @NO;
@@ -337,6 +382,7 @@ void LCStealthHooksInit(NSString *guestBundlePath, NSString *guestHomePath) {
             litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, orig_proc_name, hook_proc_name, nil);
         }
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, getprogname, hook_getprogname, nil);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, getenv, hook_getenv, nil);
         swizzle(NSProcessInfo.class, @selector(environment), @selector(lcpriv_environment));
         Class runtimeProcCls = [NSProcessInfo.processInfo class];
         if (runtimeProcCls && runtimeProcCls != NSProcessInfo.class) {

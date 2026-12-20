@@ -26,9 +26,14 @@
 
 #pragma mark - iOS 17+ NWProxyConfig Builder (dynamic, zero hard link)
 
+static BOOL lc_should_sinkhole_killswitch(LCPrivacyRuntimeConfig *cfg) {
+    return cfg.enabled && cfg.proxyEnabled && cfg.blockWithoutProxy && !cfg.hasActiveProxyEndpoint;
+}
+
 id LCCreateNWProxyConfigIfAvailable(void) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (!cfg.hasActiveProxyEndpoint) return nil;
+    BOOL killSwitch = lc_should_sinkhole_killswitch(cfg);
+    if (!cfg.hasActiveProxyEndpoint && !killSwitch) return nil;
 
     if (@available(iOS 17.0, *)) {
         void *nwHandle = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY);
@@ -46,14 +51,15 @@ id LCCreateNWProxyConfigIfAvailable(void) {
 
         if (!p_endpoint_create) return nil;
 
+        const char *hostCStr = killSwitch ? "127.0.0.1" : cfg.proxyHost.UTF8String;
         char portBuf[16];
-        snprintf(portBuf, sizeof(portBuf), "%ld", (long)cfg.proxyPort);
-        void *rawEndpoint = p_endpoint_create(cfg.proxyHost.UTF8String, portBuf);
+        snprintf(portBuf, sizeof(portBuf), "%ld", (long)(killSwitch ? 9 : cfg.proxyPort));
+        void *rawEndpoint = p_endpoint_create(hostCStr, portBuf);
         if (!rawEndpoint) return nil;
         id endpoint = CFBridgingRelease(rawEndpoint);
 
         void *rawProxyCfg = NULL;
-        if ([cfg.proxyType isEqualToString:@"http"]) {
+        if (!killSwitch && [cfg.proxyType isEqualToString:@"http"]) {
             if (p_create_http) {
                 rawProxyCfg = p_create_http((__bridge void *)endpoint, NULL);
             }
@@ -66,7 +72,7 @@ id LCCreateNWProxyConfigIfAvailable(void) {
         if (!rawProxyCfg) return nil;
         id proxyCfg = CFBridgingRelease(rawProxyCfg);
 
-        if (p_set_auth && cfg.proxyUsername.length > 0) {
+        if (!killSwitch && p_set_auth && cfg.proxyUsername.length > 0) {
             p_set_auth((__bridge void *)proxyCfg,
                        cfg.proxyUsername.UTF8String,
                        (cfg.proxyPassword ?: @"").UTF8String);
@@ -80,6 +86,13 @@ id LCCreateNWProxyConfigIfAvailable(void) {
 
 static NSDictionary *lc_build_cfnetwork_proxy_dict(void) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (lc_should_sinkhole_killswitch(cfg)) {
+        return @{
+            @"SOCKSEnable": @YES,
+            @"SOCKSProxy": @"127.0.0.1",
+            @"SOCKSPort": @(9),
+        };
+    }
     if (!cfg.hasActiveProxyEndpoint) return nil;
 
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
@@ -163,7 +176,7 @@ static void (*p_nw_parameters_set_privacy_context)(void *parameters, void *priva
 
 static void *hook_nw_connection_create(void *endpoint, void *parameters) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
-    if (cfg.hasActiveProxyEndpoint && parameters &&
+    if ((cfg.hasActiveProxyEndpoint || lc_should_sinkhole_killswitch(cfg)) && parameters &&
         p_nw_privacy_context_create && p_nw_privacy_context_add_proxy && p_nw_parameters_set_privacy_context) {
         static id gNWPrivacyCtx = nil;
         static dispatch_once_t onceToken;
@@ -411,16 +424,41 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
         return -1;
     }
 
-    // Pick first address matching socket's address family
-    struct addrinfo *chosen = NULL;
+    // Pick first address matching socket's address family (or IPv4-mapped IPv6 if AF_INET6 socket + IPv4 proxy)
+    struct sockaddr_storage proxyAddrStorage;
+    memset(&proxyAddrStorage, 0, sizeof(proxyAddrStorage));
+    const struct sockaddr *proxySockAddr = NULL;
+    socklen_t proxySockLen = 0;
+
     for (struct addrinfo *p = res; p; p = p->ai_next) {
         if (p->ai_family == addr->sa_family) {
-            chosen = p;
+            memcpy(&proxyAddrStorage, p->ai_addr, p->ai_addrlen);
+            proxySockAddr = (const struct sockaddr *)&proxyAddrStorage;
+            proxySockLen = p->ai_addrlen;
             break;
         }
     }
-    if (!chosen) {
-        freeaddrinfo(res);
+    if (!proxySockAddr && addr->sa_family == AF_INET6) {
+        for (struct addrinfo *p = res; p; p = p->ai_next) {
+            if (p->ai_family == AF_INET) {
+                int v6only = 0;
+                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+                const struct sockaddr_in *sin4 = (const struct sockaddr_in *)p->ai_addr;
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&proxyAddrStorage;
+                sin6->sin6_family = AF_INET6;
+                sin6->sin6_port = sin4->sin_port;
+                sin6->sin6_addr.s6_addr[10] = 0xFF;
+                sin6->sin6_addr.s6_addr[11] = 0xFF;
+                memcpy(&sin6->sin6_addr.s6_addr[12], &sin4->sin_addr, 4);
+                proxySockAddr = (const struct sockaddr *)sin6;
+                proxySockLen = sizeof(struct sockaddr_in6);
+                break;
+            }
+        }
+    }
+    freeaddrinfo(res);
+
+    if (!proxySockAddr) {
         gInProxyConnect = false;
         errno = EAFNOSUPPORT;
         return -1;
@@ -443,8 +481,7 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &handshakeTo, sizeof(handshakeTo));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &handshakeTo, sizeof(handshakeTo));
 
-    int cRet = orig_connect(fd, chosen->ai_addr, chosen->ai_addrlen);
-    freeaddrinfo(res);
+    int cRet = orig_connect(fd, proxySockAddr, proxySockLen);
 
     bool ok = false;
     if (cRet == 0) {
@@ -476,7 +513,7 @@ void LCNetworkProxyHooksInit(void) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (!cfg.enabled || !cfg.proxyEnabled) return;
 
-    if (cfg.hasActiveProxyEndpoint) {
+    if (cfg.hasActiveProxyEndpoint || lc_should_sinkhole_killswitch(cfg)) {
         swizzleClassMethod(NSURLSessionConfiguration.class,
                            @selector(defaultSessionConfiguration),
                            @selector(lcpriv_defaultSessionConfiguration));
