@@ -22,8 +22,15 @@ static id (*orig_WKWebsiteDataStore_nonPersistentDataStore)(id, SEL) = NULL;
 static id (*orig_WKWebsiteDataStore_dataStoreForIdentifier)(id, SEL, id) = NULL;
 static void *(*orig_WKWebViewConfig_init)(void *, SEL) = NULL;
 static void (*orig_WKWebViewConfig_setWebsiteDataStore)(id, SEL, id) = NULL;
+static void (*orig_WKWebViewConfig_setUserContentController)(id, SEL, id) = NULL;
+static void (*orig_WKUserContentController_removeAllUserScripts)(id, SEL) = NULL;
+static void (*orig_WKUserContentController_removeAllUserScriptsFromWorld)(id, SEL, id) = NULL;
+static void (*orig_WKUserContentController_privRemoveAllForWorld)(id, SEL, id) = NULL;
 static void *(*orig_WKWebView_initWithFrameConfig)(void *, SEL, CGRect, id) = NULL;
 static void (*orig_WKWebView_setCustomUserAgent)(id, SEL, id) = NULL;
+static id (*orig_WKWebView_loadRequest)(id, SEL, id) = NULL;
+static id (*orig_WKWebView_loadHTMLString)(id, SEL, id, id) = NULL;
+static id (*orig_WKWebView_reload)(id, SEL) = NULL;
 static __thread BOOL gInDataStoreForIdHook = NO;
 
 #pragma mark - Anti-Fingerprint WKUserScript Generator
@@ -167,8 +174,12 @@ static NSString *lc_build_antifingerprint_js(void) {
 "try{"
 "  var origGID=CanvasRenderingContext2D.prototype.getImageData;"
 "  var applyImgNoise=function(img,w,h){"
+"    var changed=0;"
 "    try{var d=img.data;var rng=mulberry32(SEED^(w*31+h*17));var step=Math.max(4,Math.floor(d.length/64)*4);"
-"    for(var i=0;i<d.length;i+=step){if(d[i+3]>0){d[i]=(d[i]+(rng()>0.5?1:-1))&255;}}}catch(e){}"
+"    for(var i=0;i<d.length;i+=step){if(d[i+3]>0){var nv=d[i]+(rng()>0.5?1:-1);d[i]=nv<0?1:(nv>255?254:nv);changed++;}}"
+"    if(changed===0&&d.length>=4){for(var j=0;j<d.length;j+=4){if(d[j+3]>0){var nv2=d[j]+(rng()>0.5?1:-1);d[j]=nv2<0?1:(nv2>255?254:nv2);if(++changed>=8)break;}}}"
+"    }catch(e){}"
+"    return changed;"
 "  };"
 "  var cloneNoisedCanvas=function(src){"
 "    try{"
@@ -177,7 +188,7 @@ static NSString *lc_build_antifingerprint_js(void) {
 "      var ctx=dup.getContext('2d');if(!ctx)return null;"
 "      ctx.drawImage(src,0,0);"
 "      var img=origGID.call(ctx,0,0,dup.width,dup.height);"
-"      applyImgNoise(img,dup.width,dup.height);"
+"      if(applyImgNoise(img,dup.width,dup.height)===0)return null;"
 "      ctx.putImageData(img,0,0);"
 "      return dup;"
 "    }catch(e){return null;}"
@@ -198,7 +209,7 @@ static NSString *lc_build_antifingerprint_js(void) {
 "    return origToBlob.apply(dup||this,arguments);"
 "  },'toBlob');}"
 "}catch(e){}"
-// WebGL vendor/renderer, parameters, extensions & readPixels deterministic per-container profile
+// WebGL vendor/renderer, parameters, extensions, clearColor & readPixels deterministic per-container profile
 "try{"
 "  var GPU_NAME=\"%@\";"
 "  var glRng=mulberry32(SEED^0x57EBB101);"
@@ -213,6 +224,11 @@ static NSString *lc_build_antifingerprint_js(void) {
 "  var glMaxSamples=(glRng()>0.5)?8:4;"
 "  var glAliasedPoint=glTexSize===16384?511:64;"
 "  var glExtDropMask=Math.floor(glRng()*16);"
+"  var glClrRng=mulberry32(SEED^0xC1EA7C01);"
+"  var glClrDr=(Math.floor(glClrRng()*5)-2)/255;"
+"  var glClrDg=(Math.floor(glClrRng()*5)-2)/255;"
+"  var glClrDb=(Math.floor(glClrRng()*5)-2)/255;"
+"  if(glClrDr===0&&glClrDg===0&&glClrDb===0)glClrDg=1/255;"
 "  var patchWebGL=function(proto){"
 "    if(!proto)return;"
 "    var origGP=proto.getParameter;"
@@ -243,13 +259,22 @@ static NSString *lc_build_antifingerprint_js(void) {
 "        return true;"
 "      });"
 "    },'getSupportedExtensions');}"
+"    var origCC=proto.clearColor;"
+"    if(origCC){proto.clearColor=maskFn(function clearColor(r,g,b,a){"
+"      if(a>0&&(r>0||g>0||b>0)){"
+"        r=Math.max(0,Math.min(1,r+glClrDr));"
+"        g=Math.max(0,Math.min(1,g+glClrDg));"
+"        b=Math.max(0,Math.min(1,b+glClrDb));"
+"      }"
+"      return origCC.call(this,r,g,b,a);"
+"    },'clearColor');}"
 "    var origRP=proto.readPixels;"
 "    if(origRP){proto.readPixels=maskFn(function readPixels(x,y,w,h,fmt,type,pixels){"
 "      var r=origRP.apply(this,arguments);"
 "      try{if(pixels&&pixels.length>=4){"
 "        var rng=mulberry32(SEED^(w*13+h*7));"
 "        var step=Math.max(4,Math.floor(pixels.length/32)*4);"
-"        for(var i=0;i<pixels.length;i+=step){pixels[i]=(pixels[i]+(rng()>0.5?1:-1))&255;}"
+"        for(var i=0;i<pixels.length;i+=step){var nv=pixels[i]+(rng()>0.5?1:-1);pixels[i]=nv<0?1:(nv>255?254:nv);}"
 "      }}catch(e){}"
 "      return r;"
 "    },'readPixels');}"
@@ -259,6 +284,7 @@ static NSString *lc_build_antifingerprint_js(void) {
 "}catch(e){}"
 // AudioContext deterministic per-container noise (AudioBuffer + copyFromChannel + AnalyserNode)
 "try{"
+"  var noisedAudioBufs=(typeof WeakMap==='function')?new WeakMap():null;"
 "  var noiseFloatBuf=function(arr,salt){"
 "    if(!arr||arr.length===0||arr.__lcNoised)return;"
 "    var rng=mulberry32(SEED^salt);"
@@ -271,7 +297,14 @@ static NSString *lc_build_antifingerprint_js(void) {
 "      var origGCD=AudioBuffer.prototype.getChannelData;"
 "      AudioBuffer.prototype.getChannelData=maskFn(function getChannelData(ch){"
 "        var arr=origGCD.call(this,ch);"
-"        try{noiseFloatBuf(arr,(ch+1)*997^(this.length*31));}catch(e){}"
+"        try{"
+"          var bit=1<<(ch&30);"
+"          var mask=noisedAudioBufs?(noisedAudioBufs.get(this)||0):0;"
+"          if((mask&bit)===0){"
+"            noiseFloatBuf(arr,(ch+1)*997^(this.length*31));"
+"            if(noisedAudioBufs)noisedAudioBufs.set(this,mask|bit);"
+"          }"
+"        }catch(e){}"
 "        return arr;"
 "      },'getChannelData');"
 "    }"
@@ -312,7 +345,9 @@ static NSString *lc_build_antifingerprint_js(void) {
 "  var optFonts=['calibri','cambria','consolas','inter','roboto','segoe ui','menlo','verdana','georgia','courier new','times new roman'];"
 "  var fontRng=mulberry32(SEED^0xF0475EED);"
 "  var blockedFonts={};"
-"  for(var fi=0;fi<optFonts.length;fi++){if(fontRng()>0.55)blockedFonts[optFonts[fi]]=true;}"
+"  var blockedCount=0;"
+"  for(var fi=0;fi<optFonts.length;fi++){if(fontRng()>0.5){blockedFonts[optFonts[fi]]=true;blockedCount++;}}"
+"  if(blockedCount<2){blockedFonts[optFonts[SEED%optFonts.length]]=true;blockedFonts[optFonts[(SEED>>>4)%optFonts.length]]=true;}"
 "  var isFontBlocked=function(fontSpec){"
 "    if(!fontSpec||typeof fontSpec!=='string')return false;"
 "    var first=fontSpec.split(',')[0].replace(/['\"]/g,'').trim().toLowerCase();"
@@ -359,23 +394,26 @@ static NSString *lc_build_antifingerprint_js(void) {
 "      return origFC(font,text);"
 "    },'check');"
 "  }"
-  "  if(window.HTMLElement){"
-"    var origOWDesc=Object.getOwnPropertyDescriptor(HTMLElement.prototype,'offsetWidth');"
-"    if(origOWDesc&&origOWDesc.get){"
-"      Object.defineProperty(HTMLElement.prototype,'offsetWidth',{get:maskFn(function offsetWidth(){"
-"        var w=origOWDesc.get.call(this);"
+"  if(window.HTMLElement){"
+"    var patchFontMetric=function(prop){"
+"      var desc=Object.getOwnPropertyDescriptor(HTMLElement.prototype,prop);"
+"      if(!desc||!desc.get)return;"
+"      Object.defineProperty(HTMLElement.prototype,prop,{get:maskFn(function(){"
+"        var v=desc.get.call(this);"
 "        try{"
 "          var ff=this.style&&this.style.fontFamily;"
 "          if(ff&&ff.indexOf(',')!==-1&&isFontBlocked(ff)){"
 "            var prev=ff;var parts=ff.split(',');this.style.fontFamily=parts.slice(1).join(',');"
-"            w=origOWDesc.get.call(this);this.style.fontFamily=prev;"
+"            v=desc.get.call(this);this.style.fontFamily=prev;"
 "          }"
 "        }catch(e){}"
-"        return w;"
-"      },'get offsetWidth'),configurable:true});"
-"    }"
+"        return v;"
+"      },'get '+prop),configurable:true});"
+"    };"
+"    patchFontMetric('offsetWidth');"
+"    patchFontMetric('offsetHeight');"
 "  }"
-"  // ClientRects deterministic subpixel variance (preserves 0x0 hidden rects and DOMRect prototype)"
+// ClientRects deterministic subpixel variance (preserves 0x0 hidden rects and DOMRect prototype)
 "  var rectJitter=((mulberry32(SEED^0xC11E47)() - 0.5) * 0.0004);"
 "  var jitterRect=function(r){"
 "    if(!r||typeof r.width!=='number'||(r.width===0&&r.height===0))return r;"
@@ -388,7 +426,16 @@ static NSString *lc_build_antifingerprint_js(void) {
 "  if(window.Element&&Element.prototype.getBoundingClientRect){"
 "    var origGBCR=Element.prototype.getBoundingClientRect;"
 "    Element.prototype.getBoundingClientRect=maskFn(function getBoundingClientRect(){"
-"      return jitterRect(origGBCR.call(this));"
+"      var swapped=false,prev='';"
+"      try{"
+"        var ff=this.style&&this.style.fontFamily;"
+"        if(ff&&ff.indexOf(',')!==-1&&isFontBlocked(ff)){"
+"          prev=ff;this.style.fontFamily=ff.split(',').slice(1).join(',');swapped=true;"
+"        }"
+"      }catch(e){}"
+"      var r=origGBCR.call(this);"
+"      if(swapped){try{this.style.fontFamily=prev;}catch(e){}}"
+"      return jitterRect(r);"
 "    },'getBoundingClientRect');"
 "  }"
 "  if(window.Range&&Range.prototype.getBoundingClientRect){"
@@ -527,28 +574,22 @@ static id lc_get_container_datastore(Class dsClass) {
     return store;
 }
 
-static void lc_inject_user_script_into_config(id config) {
-    if (!config) return;
+static void lc_inject_user_script_into_ucc(id ucc) {
+    if (!ucc) return;
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (!cfg.enabled || !cfg.antiFingerprintWebView) return;
 
-    SEL uccSel = NSSelectorFromString(@"userContentController");
-    if (![config respondsToSelector:uccSel]) return;
-    id ucc = ((id (*)(id, SEL))objc_msgSend)(config, uccSel);
-    if (!ucc) {
-        Class uccClass = objc_getClass("WKUserContentController");
-        if (uccClass) {
-            ucc = [[uccClass alloc] init];
-            SEL setUccSel = NSSelectorFromString(@"setUserContentController:");
-            if ([config respondsToSelector:setUccSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(config, setUccSel, ucc);
+    id existingScript = objc_getAssociatedObject(ucc, kLCScriptInjectedKey);
+    if (existingScript) {
+        SEL scriptsSel = NSSelectorFromString(@"userScripts");
+        if ([ucc respondsToSelector:scriptsSel]) {
+            id scripts = ((id (*)(id, SEL))objc_msgSend)(ucc, scriptsSel);
+            if ([scripts isKindOfClass:NSArray.class] && [(NSArray *)scripts containsObject:existingScript]) {
+                return;
             }
+        } else {
+            return;
         }
-    }
-    if (!ucc) return;
-
-    if ([objc_getAssociatedObject(ucc, kLCScriptInjectedKey) boolValue]) {
-        return;
     }
 
     Class scriptClass = objc_getClass("WKUserScript");
@@ -564,8 +605,40 @@ static void lc_inject_user_script_into_config(id config) {
         SEL addSel = NSSelectorFromString(@"addUserScript:");
         if ([ucc respondsToSelector:addSel]) {
             ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, userScript);
-            objc_setAssociatedObject(ucc, kLCScriptInjectedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(ucc, kLCScriptInjectedKey, userScript, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+    }
+}
+
+static void lc_inject_user_script_into_config(id config) {
+    if (!config) return;
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!cfg.enabled || !cfg.antiFingerprintWebView) return;
+
+    SEL uccSel = NSSelectorFromString(@"userContentController");
+    if (![config respondsToSelector:uccSel]) return;
+    id ucc = ((id (*)(id, SEL))objc_msgSend)(config, uccSel);
+    if (!ucc) {
+        Class uccClass = objc_getClass("WKUserContentController");
+        if (uccClass) {
+            ucc = [[uccClass alloc] init];
+            if (orig_WKWebViewConfig_setUserContentController) {
+                orig_WKWebViewConfig_setUserContentController(config, NSSelectorFromString(@"setUserContentController:"), ucc);
+            }
+        }
+    }
+    lc_inject_user_script_into_ucc(ucc);
+}
+
+static void lc_ensure_webview_script_injected(id webView) {
+    if (!webView) return;
+    LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
+    if (!cfg.enabled || !cfg.antiFingerprintWebView) return;
+    SEL cfgSel = NSSelectorFromString(@"configuration");
+    if (![webView respondsToSelector:cfgSel]) return;
+    id config = ((id (*)(id, SEL))objc_msgSend)(webView, cfgSel);
+    if (config) {
+        lc_inject_user_script_into_config(config);
     }
 }
 
@@ -653,6 +726,54 @@ static void *hook_WKWebViewConfig_init(void *selfPtr, SEL _cmd) {
     return rawCfg;
 }
 
+static void hook_WKWebViewConfig_setUserContentController(id self, SEL _cmd, id ucc) {
+    if (orig_WKWebViewConfig_setUserContentController) {
+        orig_WKWebViewConfig_setUserContentController(self, _cmd, ucc);
+    }
+    if (ucc) {
+        lc_inject_user_script_into_ucc(ucc);
+    }
+}
+
+static void hook_WKUserContentController_removeAllUserScripts(id self, SEL _cmd) {
+    if (orig_WKUserContentController_removeAllUserScripts) {
+        orig_WKUserContentController_removeAllUserScripts(self, _cmd);
+    }
+    // Re-inject immediately if Chrome/guest cleared our user script
+    lc_inject_user_script_into_ucc(self);
+}
+
+static void hook_WKUserContentController_removeAllUserScriptsFromWorld(id self, SEL _cmd, id contentWorld) {
+    if (orig_WKUserContentController_removeAllUserScriptsFromWorld) {
+        orig_WKUserContentController_removeAllUserScriptsFromWorld(self, _cmd, contentWorld);
+    }
+    // Re-inject immediately if our pageWorld user script was removed
+    lc_inject_user_script_into_ucc(self);
+}
+
+static void hook_WKUserContentController_privRemoveAllForWorld(id self, SEL _cmd, id contentWorld) {
+    if (orig_WKUserContentController_privRemoveAllForWorld) {
+        orig_WKUserContentController_privRemoveAllForWorld(self, _cmd, contentWorld);
+    }
+    // Re-inject immediately if our pageWorld user script was removed
+    lc_inject_user_script_into_ucc(self);
+}
+
+static id hook_WKWebView_loadRequest(id self, SEL _cmd, id request) {
+    lc_ensure_webview_script_injected(self);
+    return orig_WKWebView_loadRequest ? orig_WKWebView_loadRequest(self, _cmd, request) : nil;
+}
+
+static id hook_WKWebView_loadHTMLString(id self, SEL _cmd, id html, id baseURL) {
+    lc_ensure_webview_script_injected(self);
+    return orig_WKWebView_loadHTMLString ? orig_WKWebView_loadHTMLString(self, _cmd, html, baseURL) : nil;
+}
+
+static id hook_WKWebView_reload(id self, SEL _cmd) {
+    lc_ensure_webview_script_injected(self);
+    return orig_WKWebView_reload ? orig_WKWebView_reload(self, _cmd) : nil;
+}
+
 static void hook_WKWebViewConfig_setWebsiteDataStore(id self, SEL _cmd, id dataStore) {
     LCPrivacyRuntimeConfig *cfg = [LCPrivacyRuntimeConfig shared];
     if (cfg.enabled && dataStore) {
@@ -736,6 +857,31 @@ void LCWebViewPrivacyApplyLateClassHooks(void) {
         method_setImplementation(mSetDS, (IMP)hook_WKWebViewConfig_setWebsiteDataStore);
     }
 
+    Method mSetUCC = class_getInstanceMethod(cfgClass, NSSelectorFromString(@"setUserContentController:"));
+    if (mSetUCC) {
+        orig_WKWebViewConfig_setUserContentController = (void (*)(id, SEL, id))method_getImplementation(mSetUCC);
+        method_setImplementation(mSetUCC, (IMP)hook_WKWebViewConfig_setUserContentController);
+    }
+
+    Class uccClass = objc_getClass("WKUserContentController");
+    if (uccClass) {
+        Method mRmAll = class_getInstanceMethod(uccClass, NSSelectorFromString(@"removeAllUserScripts"));
+        if (mRmAll) {
+            orig_WKUserContentController_removeAllUserScripts = (void (*)(id, SEL))method_getImplementation(mRmAll);
+            method_setImplementation(mRmAll, (IMP)hook_WKUserContentController_removeAllUserScripts);
+        }
+        Method mRmWorld = class_getInstanceMethod(uccClass, NSSelectorFromString(@"removeAllUserScriptsFromContentWorld:"));
+        if (mRmWorld) {
+            orig_WKUserContentController_removeAllUserScriptsFromWorld = (void (*)(id, SEL, id))method_getImplementation(mRmWorld);
+            method_setImplementation(mRmWorld, (IMP)hook_WKUserContentController_removeAllUserScriptsFromWorld);
+        }
+        Method mPrivRmWorld = class_getInstanceMethod(uccClass, NSSelectorFromString(@"_removeAllUserScriptsAssociatedWithContentWorld:"));
+        if (mPrivRmWorld) {
+            orig_WKUserContentController_privRemoveAllForWorld = (void (*)(id, SEL, id))method_getImplementation(mPrivRmWorld);
+            method_setImplementation(mPrivRmWorld, (IMP)hook_WKUserContentController_privRemoveAllForWorld);
+        }
+    }
+
     Method mWVInit = class_getInstanceMethod(wvClass, NSSelectorFromString(@"initWithFrame:configuration:"));
     if (mWVInit) {
         orig_WKWebView_initWithFrameConfig = (void *(*)(void *, SEL, CGRect, id))method_getImplementation(mWVInit);
@@ -746,6 +892,24 @@ void LCWebViewPrivacyApplyLateClassHooks(void) {
     if (mSetUA) {
         orig_WKWebView_setCustomUserAgent = (void (*)(id, SEL, id))method_getImplementation(mSetUA);
         method_setImplementation(mSetUA, (IMP)hook_WKWebView_setCustomUserAgent);
+    }
+
+    Method mLoadReq = class_getInstanceMethod(wvClass, NSSelectorFromString(@"loadRequest:"));
+    if (mLoadReq) {
+        orig_WKWebView_loadRequest = (id (*)(id, SEL, id))method_getImplementation(mLoadReq);
+        method_setImplementation(mLoadReq, (IMP)hook_WKWebView_loadRequest);
+    }
+
+    Method mLoadHTML = class_getInstanceMethod(wvClass, NSSelectorFromString(@"loadHTMLString:baseURL:"));
+    if (mLoadHTML) {
+        orig_WKWebView_loadHTMLString = (id (*)(id, SEL, id, id))method_getImplementation(mLoadHTML);
+        method_setImplementation(mLoadHTML, (IMP)hook_WKWebView_loadHTMLString);
+    }
+
+    Method mReload = class_getInstanceMethod(wvClass, NSSelectorFromString(@"reload"));
+    if (mReload) {
+        orig_WKWebView_reload = (id (*)(id, SEL))method_getImplementation(mReload);
+        method_setImplementation(mReload, (IMP)hook_WKWebView_reload);
     }
 }
 
