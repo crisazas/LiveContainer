@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Darwin
 
 struct LCDevicePreset: Identifiable, Hashable {
     let id: String              // e.g. "iPhone16,1" (hw.machine / utsname.machine)
@@ -28,15 +29,51 @@ struct LCDevicePreset: Identifiable, Hashable {
         LCDevicePreset(id: "iPhone17,2", displayName: "iPhone 16 Pro Max", hwModel: "D94AP", socId: "T8140", gpuName: "Apple A18 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 440, screenHeight: 956, screenScale: 3),
         LCDevicePreset(id: "iPhone17,3", displayName: "iPhone 16", hwModel: "D47AP", socId: "T8140", gpuName: "Apple A18 GPU", cpuCount: 6, memoryGB: 8, screenWidth: 393, screenHeight: 852, screenScale: 3),
         LCDevicePreset(id: "iPhone17,4", displayName: "iPhone 16 Plus", hwModel: "D48AP", socId: "T8140", gpuName: "Apple A18 GPU", cpuCount: 6, memoryGB: 8, screenWidth: 430, screenHeight: 932, screenScale: 3),
+        LCDevicePreset(id: "iPhone17,5", displayName: "iPhone 16e", hwModel: "V59AP", socId: "T8140", gpuName: "Apple A18 GPU", cpuCount: 6, memoryGB: 8, screenWidth: 390, screenHeight: 844, screenScale: 3),
         LCDevicePreset(id: "iPhone16,1", displayName: "iPhone 15 Pro", hwModel: "D83AP", socId: "T8130", gpuName: "Apple A17 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 393, screenHeight: 852, screenScale: 3),
         LCDevicePreset(id: "iPhone16,2", displayName: "iPhone 15 Pro Max", hwModel: "D84AP", socId: "T8130", gpuName: "Apple A17 Pro GPU", cpuCount: 6, memoryGB: 8, screenWidth: 430, screenHeight: 932, screenScale: 3),
         LCDevicePreset(id: "iPhone15,4", displayName: "iPhone 15", hwModel: "D37AP", socId: "T8120", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 393, screenHeight: 852, screenScale: 3),
+        LCDevicePreset(id: "iPhone15,5", displayName: "iPhone 15 Plus", hwModel: "D38AP", socId: "T8120", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 430, screenHeight: 932, screenScale: 3),
         LCDevicePreset(id: "iPhone15,2", displayName: "iPhone 14 Pro", hwModel: "D73AP", socId: "T8120", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 393, screenHeight: 852, screenScale: 3),
+        LCDevicePreset(id: "iPhone15,3", displayName: "iPhone 14 Pro Max", hwModel: "D74AP", socId: "T8120", gpuName: "Apple A16 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 430, screenHeight: 932, screenScale: 3),
         LCDevicePreset(id: "iPhone14,7", displayName: "iPhone 14", hwModel: "D27AP", socId: "T8110", gpuName: "Apple A15 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 390, screenHeight: 844, screenScale: 3),
+        LCDevicePreset(id: "iPhone14,2", displayName: "iPhone 13 Pro", hwModel: "D63AP", socId: "T8110", gpuName: "Apple A15 GPU", cpuCount: 6, memoryGB: 6, screenWidth: 390, screenHeight: 844, screenScale: 3),
+        LCDevicePreset(id: "iPhone14,5", displayName: "iPhone 13", hwModel: "D17AP", socId: "T8110", gpuName: "Apple A15 GPU", cpuCount: 6, memoryGB: 4, screenWidth: 390, screenHeight: 844, screenScale: 3),
     ]
 
+    static var hostMachineIdentifier: String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let mirror = Mirror(reflecting: sysinfo.machine)
+        let bytes = mirror.children.compactMap { $0.value as? Int8 }.prefix { $0 != 0 }
+        return String(decoding: bytes.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    static var hostScreenDimensions: (width: Int, height: Int)? {
+        let machine = hostMachineIdentifier
+        if let exact = catalog.first(where: { $0.id == machine }) {
+            return (exact.screenWidth, exact.screenHeight)
+        }
+        switch machine {
+        case "iPhone13,2", "iPhone13,3":
+            return (390, 844)
+        default:
+            return nil
+        }
+    }
+
+    static var compatibleCatalog: [LCDevicePreset] {
+        if let dims = hostScreenDimensions {
+            let matching = catalog.filter { $0.screenWidth == dims.width && $0.screenHeight == dims.height }
+            if matching.count >= 2 {
+                return matching
+            }
+        }
+        return catalog
+    }
+
     static func find(_ id: String) -> LCDevicePreset {
-        return catalog.first(where: { $0.id == id }) ?? catalog[4]
+        return catalog.first(where: { $0.id == id }) ?? compatibleCatalog[0]
     }
 }
 
@@ -206,7 +243,8 @@ struct LCPrivacyProfile: Equatable {
 
     static func defaultProfile(forFolderName folderName: String) -> LCPrivacyProfile {
         let seed = deterministicHash(folderName.isEmpty ? UUID().uuidString : folderName)
-        let device = LCDevicePreset.catalog[Int(seed % UInt64(LCDevicePreset.catalog.count))]
+        let pool = LCDevicePreset.compatibleCatalog
+        let device = pool[Int(seed % UInt64(pool.count))]
 
         var profile = LCPrivacyProfile()
         profile.devicePresetId = device.id
@@ -324,8 +362,9 @@ struct LCPrivacyProfile: Equatable {
     }
 
     mutating func randomizeIdentity() {
-        let otherDevices = LCDevicePreset.catalog.filter { $0.id != devicePresetId }
-        let device = otherDevices.randomElement() ?? LCDevicePreset.catalog[0]
+        let pool = LCDevicePreset.compatibleCatalog
+        let otherDevices = pool.filter { $0.id != devicePresetId }
+        let device = otherDevices.randomElement() ?? pool[0]
         applyDevicePreset(device)
         spoofedIDFA = UUID().uuidString
         webDataStoreUUID = UUID().uuidString

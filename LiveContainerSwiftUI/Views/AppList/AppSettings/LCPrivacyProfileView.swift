@@ -83,7 +83,7 @@ struct LCPrivacyProfileView: View {
                         HStack {
                             Text("GPU / CPU / RAM")
                             Spacer()
-                            Text("\(container.privacyProfile.devicePreset.gpuName) · \(container.privacyProfile.devicePreset.cpuCount)c · \(container.privacyProfile.devicePreset.memoryGB)GB")
+                            Text("\(container.privacyProfile.devicePreset.gpuName) · \(container.privacyProfile.devicePreset.cpuCount)c · \(container.privacyProfile.devicePreset.memoryGB)GB · \(container.privacyProfile.devicePreset.screenWidth)×\(container.privacyProfile.devicePreset.screenHeight)")
                                 .font(.footnote)
                                 .foregroundStyle(.gray)
                                 .multilineTextAlignment(.trailing)
@@ -374,7 +374,7 @@ struct LCPrivacyProfileView: View {
                 } header: {
                     Text("Fingerprint Web (WKUserScript)")
                 } footer: {
-                    Text("Inyecta protección en DocumentStart para navigator, screen, timezone, ruido determinista en Canvas/WebGL/Audio y WebRTC.")
+                    Text("Inyecta protección en DocumentStart para Canvas/WebGL/Audio, DOMRect, cuota de Storage, timezone/Intl y bloqueo de fugas WebRTC.")
                 }
 
                 // MARK: - Stealth Hardening
